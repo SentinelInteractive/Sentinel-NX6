@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net48</TargetFramework>
+    <AssemblyName>Sentinel.Managed.ReloadPeer</AssemblyName>
+    <LangVersion>5</LangVersion>
+    <PlatformTarget>x64</PlatformTarget>
+    <Deterministic>true</Deterministic>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Sentinel.PluginApi\Sentinel.PluginApi.csproj" />
+    <ProjectReference Include="..\Sentinel.Managed.Contract\Sentinel.Managed.Contract.csproj" />
+    <ProjectReference Include="..\Sentinel.Rage\Sentinel.Rage.csproj" />
+  </ItemGroup>
+</Project>

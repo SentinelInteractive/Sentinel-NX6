@@ -1,0 +1,40 @@
+[package]
+name = "sentinel-title-tick"
+description = "Title notification policy and opt-in resident read-only T2 observations."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+t2 = []
+t3 = ["dep:sentinel-plugin-abi"]
+resident-t2 = ["dep:windows-sys"]
+
+[dependencies]
+sentinel-plugin-abi = { workspace = true, optional = true }
+
+[build-dependencies]
+cc = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, optional = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Kernel",
+    "Win32_System_Memory",
+    "Win32_System_Performance",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+] }
+
+[[example]]
+name = "t2_fake_log"
+required-features = ["t2"]
+
+[lints]
+workspace = true

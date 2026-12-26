@@ -1,0 +1,74 @@
+use sentinel_plugin::facade::*;
+
+#[test]
+fn controls_registration_is_generation_scoped() {
+    if !enabled() {
+        assert!(open_owner(61).is_err());
+        return;
+    }
+    open_owner(61).unwrap();
+    open_owner(62).unwrap();
+    register_controls(61).unwrap();
+    assert!(register_controls(61).is_err());
+    assert!(register_controls(62).is_err());
+    observe_window(1, true);
+    advance_frame();
+    assert_eq!(poll_controls(61).unwrap().0, 0);
+    observe_key(0x77, true);
+    observe_key(0x77, false);
+    advance_frame();
+    assert_eq!(poll_controls(61).unwrap().0, 1, "tap between presents");
+    observe_key(0x77, true);
+    observe_host_buttons(0x10);
+    advance_frame();
+    assert_eq!(poll_controls(61).unwrap().0, 3);
+    observe_key(0x77, true);
+    advance_frame();
+    assert_eq!(poll_controls(61).unwrap().0, 0);
+    submit_controls(false).unwrap();
+    observe_window(1, false);
+    assert!(submit_controls(false).is_err());
+    observe_window(1, true);
+    observe_key(0x77, true);
+    advance_frame();
+    assert_eq!(poll_controls(61).unwrap().0, 0);
+    submit_controls(false).unwrap();
+    assert!(poll_controls(62).is_err());
+    assert_eq!(poll_controls(61).unwrap().0, 4);
+    submit_controls(true).unwrap();
+    close_owner(61);
+    assert!(poll_controls(61).is_err());
+    assert!(submit_controls(false).is_err());
+    register_controls(62).unwrap();
+    assert_eq!(poll_controls(62).unwrap().0, 0);
+    close_owner(62);
+    let binding = bind_lifecycle().unwrap();
+    assert!(bind_lifecycle().is_none());
+    observe_key(0x78, true);
+    observe_key(0x78, true);
+    let request = binding.take().unwrap();
+    assert_eq!(request.action, Lifecycle::Reload);
+    assert!(binding.complete(request, LifecycleOutcome::Success, 7, PluginState::Running));
+    assert_eq!(binding.take(), None);
+    observe_key(0x75, true);
+    observe_window(1, false);
+    observe_window(1, true);
+    let request = binding.take().expect("accepted lifecycle requests must survive focus changes");
+    assert_eq!(request.action, Lifecycle::Unload);
+    assert!(binding.complete(request, LifecycleOutcome::Success, 0, PluginState::Unloaded));
+    let before = binding.status();
+    assert!(lifecycle_console("rphreload", "unknown").unwrap().is_err());
+    assert!(lifecycle_console("rphload", "C:\\private\\example.dll").unwrap().is_err());
+    observe_window(1, false);
+    assert!(lifecycle_console("rphstatus", "controls").unwrap().unwrap().contains("generation=0 state=Unloaded"));
+    assert_eq!(before, binding.status(), "status must not mutate the mailbox");
+    assert!(submit_lifecycle(Lifecycle::Load).is_err());
+    observe_window(1, true);
+    submit_lifecycle(Lifecycle::Load).unwrap();
+    drop(binding);
+    let results = drain_lifecycle_results();
+    assert_eq!(results.len(), 3);
+    assert_eq!(results[2].outcome, LifecycleOutcome::Cancelled);
+    assert!(submit_lifecycle(Lifecycle::Load).is_err());
+    assert_eq!(bind_lifecycle().unwrap().take(), None);
+}

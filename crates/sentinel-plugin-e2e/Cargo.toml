@@ -1,0 +1,26 @@
+[package]
+name = "sentinel-plugin-e2e"
+description = "Diagnostic plugin: one-shot native_call_readonly e2e via host API at 0x8B call site."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+sentinel-plugin-abi.workspace = true
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Threading",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Kernel",
+    "Win32_System_Memory",
+    "Win32_System_SystemServices",
+] }
+
+[lints]
+workspace = true

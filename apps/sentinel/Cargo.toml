@@ -1,0 +1,52 @@
+[package]
+name = "sentinel"
+description = "Command-line front end: inspect, census, convert, run."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+sentinel-plugin-abi.workspace = true
+sentinel-core.workspace = true
+sentinel-pe.workspace = true
+sentinel-loader.workspace = true
+sentinel-hle.workspace = true
+sentinel-plugin.workspace = true
+sentinel-plugin-host = { workspace = true, features = ["resident-spawn"] }
+sentinel-plugin-dotnet-host.workspace = true
+sentinel-gpu.workspace = true
+sentinel-shader = { workspace = true, features = ["host"] }
+sentinel-game.workspace = true
+sentinel-title-tick = { path = "../../crates/sentinel-title-tick", features = ["resident-t2", "t3"] }
+anyhow.workspace = true
+blake3.workspace = true
+memchr.workspace = true
+clap.workspace = true
+walkdir.workspace = true
+sentinel-tracy.workspace = true
+tracing.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_LibraryLoader", "Win32_System_Threading"] }
+
+[features]
+# Compatibility feature; the host getter diagnostic requires a runtime opt-in.
+t3 = ["sentinel-title-tick/t3"]
+# Debug-level logs and the debugging switches (frame capture, stack dumps,
+# the host debug layer, scripted keys). Off in a plain release build.
+diagnostics = [
+    "sentinel-core/diagnostics",
+    "sentinel-hle/diagnostics",
+    "sentinel-loader/diagnostics",
+    "sentinel-shader/diagnostics",
+]
+# A Tracy profiler client (`sentinel-tracy`): zones, frame marks, plots and
+# thread names for `tracy-profiler` or `tracy-capture` to read. Off in the
+# release and diag builds.
+tracy = ["sentinel-tracy/tracy"]
+# NVIDIA's Aftermath on Windows (`sentinel-gpu` `aftermath.rs`, `SENTINEL_AFTERMATH`): built only
+# when asked for (`--features aftermath`).
+aftermath = ["sentinel-hle/aftermath"]
+
+[lints]
+workspace = true

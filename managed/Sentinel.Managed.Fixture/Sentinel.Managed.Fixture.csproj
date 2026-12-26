@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net48</TargetFramework>
+    <AssemblyName>Sentinel.Managed.Fixture</AssemblyName>
+    <RootNamespace>Sentinel.Managed.Fixture</RootNamespace>
+    <LangVersion>5</LangVersion>
+    <Version>1.0.0</Version>
+    <AssemblyVersion>1.0.0.0</AssemblyVersion>
+    <FileVersion>1.0.0.0</FileVersion>
+    <InformationalVersion>1.0.0</InformationalVersion>
+    <Deterministic>true</Deterministic>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Sentinel.PluginApi\Sentinel.PluginApi.csproj" />
+    <ProjectReference Include="..\Sentinel.Managed.Contract\Sentinel.Managed.Contract.csproj" />
+    <ProjectReference Include="..\Sentinel.Rage\Sentinel.Rage.csproj" />
+  </ItemGroup>
+</Project>

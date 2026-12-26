@@ -1,0 +1,25 @@
+[package]
+name = "sentinel-plugin-host"
+description = "Host-side native plugin loader/lifecycle for Sentinel RPH6 seam."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+sentinel-pe.workspace = true
+sentinel-plugin.workspace = true
+sentinel-plugin-abi.workspace = true
+sentinel-plugin-dotnet-host.workspace = true
+sentinel-title-tick = { path = "../sentinel-title-tick", features = ["t3"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }
+
+[features]
+resident-spawn = ["sentinel-title-tick/resident-t2"]
+
+[dev-dependencies]
+sentinel-title-tick = { path = "../sentinel-title-tick", features = ["resident-t2", "t3"] }
+
+[lints]
+workspace = true
