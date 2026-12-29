@@ -8,7 +8,11 @@
 //! `SENTINEL_AB=<switch>[:<seconds>]`, with `<switch>` one of
 //! `object_diff`, `early_start`, `bind_prologue`,
 //! `object_helpers`, `touch_after_send`, `touch_always`,
-//! `first_send`, `objects_first`, `small_batches`, `defer_close` and
+//! `first_send`, `objects_first`, `small_batches`, `defer_close`,
+//! `idle_feed`, `dry_copies`, `submit_line`, `long_tasks_first`,
+//! `bind_ahead`, `entries_ahead`, `copies_beside`, `two_queues` (the title's
+//! compute queues on a host queue of their own, `crate::queues`),
+//! `fast_shadows`, `fast_shading`, `fast_lighting` (`crate::fastlight`) and
 //! `title_settings` (the values of `SENTINEL_TITLE_SETTINGS`), and turns
 //! of 2 seconds where none are given. The switch's own variable is not read then. A turn is
 //! told by the wall clock alone, so that the frame trace with
@@ -31,6 +35,17 @@ pub(crate) enum Switch {
     ObjectsFirst,
     SmallBatches,
     DeferClose,
+    IdleFeed,
+    DryCopies,
+    SubmitLine,
+    LongTasksFirst,
+    BindAhead,
+    EntriesAhead,
+    CopiesBeside,
+    TwoQueues,
+    FastShadows,
+    FastShading,
+    FastLighting,
     TitleSettings,
 }
 
@@ -59,6 +74,17 @@ fn parse(value: &str) -> Option<(Switch, u64)> {
         "objects_first" => Switch::ObjectsFirst,
         "small_batches" => Switch::SmallBatches,
         "defer_close" => Switch::DeferClose,
+        "idle_feed" => Switch::IdleFeed,
+        "dry_copies" => Switch::DryCopies,
+        "submit_line" => Switch::SubmitLine,
+        "long_tasks_first" => Switch::LongTasksFirst,
+        "bind_ahead" => Switch::BindAhead,
+        "entries_ahead" => Switch::EntriesAhead,
+        "copies_beside" => Switch::CopiesBeside,
+        "two_queues" => Switch::TwoQueues,
+        "fast_shadows" => Switch::FastShadows,
+        "fast_shading" => Switch::FastShading,
+        "fast_lighting" => Switch::FastLighting,
         "title_settings" => Switch::TitleSettings,
         _ => return None,
     };
@@ -99,6 +125,12 @@ pub fn title_settings() -> Option<bool> {
     turned(Switch::TitleSettings)
 }
 
+/// `long_tasks_first`: whether the title's long recording tasks go ahead in
+/// this turn (`sentinel_game::task_order`); `None` where they are not turned.
+pub fn long_tasks_first() -> Option<bool> {
+    turned(Switch::LongTasksFirst)
+}
+
 /// Once a frame, at its present.
 pub(crate) fn presented() {
     if let Some((_, turn)) = asked() {
@@ -116,6 +148,23 @@ mod tests {
         assert_eq!(parse("object_diff"), Some((Switch::ObjectDiff, TURN_US)));
         assert_eq!(parse("early_start:4"), Some((Switch::EarlyStart, 4_000_000)));
         assert_eq!(parse("title_settings:8"), Some((Switch::TitleSettings, 8_000_000)));
+        assert_eq!(parse("idle_feed"), Some((Switch::IdleFeed, TURN_US)));
+        assert_eq!(parse("dry_copies:6"), Some((Switch::DryCopies, 6_000_000)));
+        assert_eq!(parse("submit_line:6"), Some((Switch::SubmitLine, 6_000_000)));
+        assert_eq!(parse("long_tasks_first:6"), Some((Switch::LongTasksFirst, 6_000_000)));
+        assert_eq!(
+            parse("entries_ahead:6"),
+            Some((Switch::EntriesAhead, 6_000_000))
+        );
+        assert_eq!(
+            parse("copies_beside:6"),
+            Some((Switch::CopiesBeside, 6_000_000))
+        );
+        assert_eq!(parse("two_queues:6"), Some((Switch::TwoQueues, 6_000_000)));
+        assert_eq!(parse("fast_shadows:6"), Some((Switch::FastShadows, 6_000_000)));
+        assert_eq!(parse("fast_shading:6"), Some((Switch::FastShading, 6_000_000)));
+        assert_eq!(parse("fast_lighting:6"), Some((Switch::FastLighting, 6_000_000)));
+        assert_eq!(parse("bind_ahead:6"), Some((Switch::BindAhead, 6_000_000)));
         assert_eq!(parse("bind_prologue:60"), Some((Switch::BindPrologue, 60_000_000)));
         for bad in ["", "1", "early_start:", "early_start:0", "early_start:61", "early_start:x"] {
             assert_eq!(parse(bad), None, "{bad}");

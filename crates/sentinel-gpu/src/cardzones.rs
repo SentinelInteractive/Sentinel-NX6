@@ -429,6 +429,31 @@ thread_local! {
 /// used again by the next [`layer`].
 static SPARE: Mutex<Vec<Layer>> = Mutex::new(Vec::new());
 
+/// Layers of lists sent between submissions on another thread
+/// ([`layers_carried`]), for the next submission's flight.
+static CARRIED: Mutex<Vec<Layer>> = Mutex::new(Vec::new());
+
+/// This thread sent lists of the layer's own with no submission of its own
+/// (`crate::host::idlefeed`): the next submission's flight, which lands behind
+/// them, lands their layers too.
+pub(crate) fn layers_carried() {
+    if !on() {
+        return;
+    }
+    let mut layers = LAYERS.with(|l| std::mem::take(&mut *l.borrow_mut()));
+    if !layers.is_empty() {
+        CARRIED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .append(&mut layers);
+    }
+}
+
+/// [`layers_carried`], taken by the submission they went ahead of.
+fn carried() -> Vec<Layer> {
+    std::mem::take(&mut *CARRIED.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 /// At the start of `list`, a list of the layer's own, open and recorded
 /// while a submission is prepared on this thread (or, the present's copy,
 /// right before it): its first timestamp, under `name`. `ahead`: the list
@@ -645,7 +670,8 @@ pub(crate) fn layers_sent(runs: usize, queue: usize) -> Vec<Layer> {
         return Vec::new();
     }
     layers_before(runs, queue);
-    let mut layers = LAYERS.with(|l| std::mem::take(&mut *l.borrow_mut()));
+    let mut layers = carried();
+    LAYERS.with(|l| layers.append(&mut l.borrow_mut()));
     layers.sort_by_key(|l| (l.at.unwrap_or(0), !l.ahead));
     layers
 }
@@ -658,7 +684,8 @@ pub(crate) fn layers_unread() {
         return;
     }
     SENT.set(None);
-    let layers = LAYERS.with(|l| std::mem::take(&mut *l.borrow_mut()));
+    let mut layers = carried();
+    LAYERS.with(|l| layers.append(&mut l.borrow_mut()));
     SPARE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -976,6 +1003,10 @@ pub(crate) fn report() {
     let frames = FRAMES.swap(0, Ordering::Relaxed).max(1) as f64;
     let mut all: Vec<(f64, f64, f64, String)> = Vec::new();
     let mut queues = [(0.0, 0); 2];
+    // Every queue kind's per-frame time and stretches, for the tail line:
+    // what the heaviest forty leave out, by category and size.
+    let mut queue_entries: Vec<(usize, String, f64, f64)> = Vec::new();
+    let mut compute_entries: Vec<(f64, f64, f64, String)> = Vec::new();
     // The draws again by the program of their last stage: one pixel
     // program is in many pipelines, each too light for the forty.
     let mut last_stage: std::collections::HashMap<String, f64> = Default::default();
@@ -1001,6 +1032,20 @@ pub(crate) fn report() {
         );
         let tag = ["", " (compute queue)"][queue];
         for (name, s) in &sums {
+            queue_entries.push((
+                queue,
+                name.clone(),
+                ms(s.ticks) / frames,
+                s.stretches as f64 / frames,
+            ));
+            if name.starts_with("compute ") || name == "dispatches" {
+                compute_entries.push((
+                    ms(s.ticks) / frames,
+                    s.stretches as f64 / frames,
+                    ms(s.longest),
+                    name.clone(),
+                ));
+            }
             if let Some(programs) = name.strip_prefix(DRAWS) {
                 let last = programs.rsplit(" + ").next().unwrap_or(programs);
                 *last_stage.entry(last.to_owned()).or_default() += ms(s.ticks) / frames;
@@ -1104,6 +1149,129 @@ pub(crate) fn report() {
         .take(30)
         .map(|(name, ms)| format!("{name} {ms:.3}"))
         .collect();
+    let last_stage_total: f64 = last_stage.iter().map(|(_, ms)| *ms).sum();
+    let last_stage_top: f64 = last_stage.iter().take(30).map(|(_, ms)| *ms).sum();
+    let cat_of = |name: &str| -> usize {
+        if name.starts_with(DRAWS) {
+            0
+        } else if name.starts_with("compute ") || name == "dispatches" {
+            1
+        } else if name.starts_with("layer: ") {
+            2
+        } else if name == START {
+            3
+        } else {
+            4
+        }
+    };
+    let bucket_of = |ms: f64| -> usize {
+        if ms >= 1.0 {
+            0
+        } else if ms >= 0.5 {
+            1
+        } else if ms >= 0.25 {
+            2
+        } else if ms >= 0.1 {
+            3
+        } else if ms >= 0.05 {
+            4
+        } else if ms >= 0.02 {
+            5
+        } else if ms >= 0.01 {
+            6
+        } else if ms >= 0.005 {
+            7
+        } else if ms >= 0.002 {
+            8
+        } else {
+            9
+        }
+    };
+    let top_names: std::collections::HashSet<&str> =
+        all.iter().take(40).map(|(_, _, _, name)| name.as_str()).collect();
+    let mut all_cat = [(0.0f64, 0usize); 5];
+    let mut tail_cat = [(0.0f64, 0usize); 5];
+    let mut buckets = [(0usize, 0.0f64); 10];
+    let mut tail_entries: Vec<(f64, f64, String)> = Vec::new();
+    for (queue, name, ms, stretches) in queue_entries.drain(..) {
+        let label = if queue == 0 {
+            name.clone()
+        } else {
+            format!("{name} (compute queue)")
+        };
+        let cat = cat_of(&name);
+        all_cat[cat].0 += ms;
+        all_cat[cat].1 += 1;
+        if !top_names.contains(label.as_str()) {
+            tail_cat[cat].0 += ms;
+            tail_cat[cat].1 += 1;
+            let b = bucket_of(ms);
+            buckets[b].0 += 1;
+            buckets[b].1 += ms;
+            tail_entries.push((ms, stretches, label));
+        }
+    }
+    tail_entries.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let tail_ms: f64 = tail_entries.iter().map(|(ms, _, _)| *ms).sum();
+    let cats = ["draws", "compute", "layer", "list-start", "targets/other"];
+    let all_cats: Vec<String> = cats
+        .iter()
+        .enumerate()
+        .map(|(i, c)| format!("{c} {:.3} ms/{}", all_cat[i].0, all_cat[i].1))
+        .collect();
+    let tail_cats: Vec<String> = cats
+        .iter()
+        .enumerate()
+        .map(|(i, c)| format!("{c} {:.3} ms/{}", tail_cat[i].0, tail_cat[i].1))
+        .collect();
+    let bucket_names = [
+        ">=1", "0.5-1", "0.25-0.5", "0.1-0.25", "0.05-0.1", "0.02-0.05", "0.01-0.02",
+        "0.005-0.01", "0.002-0.005", "<0.002",
+    ];
+    let bucket_text: Vec<String> = bucket_names
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| buckets[*i].0 > 0)
+        .map(|(i, b)| format!("{b}: {} kinds/{:.3} ms", buckets[i].0, buckets[i].1))
+        .collect();
+    let tail_top: Vec<String> = tail_entries
+        .iter()
+        .take(60)
+        .map(|(ms, stretches, name)| format!("{name} {ms:.3} ({stretches:.1})"))
+        .collect();
+    compute_entries.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let compute_total: f64 = compute_entries.iter().map(|(ms, _, _, _)| *ms).sum();
+    let compute_top: Vec<String> = compute_entries
+        .iter()
+        .take(60)
+        .map(|(ms, stretches, longest, name)| {
+            format!("{name} {ms:.3} ({stretches:.1}, {longest:.3})")
+        })
+        .collect();
+    tracing::info!(
+        "compute programs (SENTINEL_CARD_TIMES), per frame over {frames:.0} frames: {:.3} ms in {} kinds; heaviest 60 as ms (stretches/frame, longest ms): {}",
+        compute_total,
+        compute_entries.len(),
+        compute_top.join("; ")
+    );
+    tracing::info!(
+        "card times tail (SENTINEL_CARD_TIMES), per frame over {frames:.0} frames: {} kinds ({} graphics + {} compute); all by category: {}; draws by last stage: {:.3} ms over {} programs (top 30 {:.3}, other {} {:.3}); unlisted beyond heaviest 40: {:.3} ms in {} kinds (avg {:.3} ms), by category: {}; tail by size: {}; heaviest 60 unlisted: {}",
+        all_cat.iter().map(|c| c.1).sum::<usize>(),
+        queues[0].1,
+        queues[1].1,
+        all_cats.join(", "),
+        last_stage_total,
+        last_stage.len(),
+        last_stage_top,
+        last_stage.len().saturating_sub(30),
+        last_stage_total - last_stage_top,
+        tail_ms,
+        tail_entries.len(),
+        tail_ms / tail_entries.len().max(1) as f64,
+        tail_cats.join(", "),
+        bucket_text.join(", "),
+        tail_top.join("; ")
+    );
     tracing::info!(
         "the card's time by what ran (SENTINEL_CARD_TIMES), per frame over {frames:.0} frames: graphics queue {:.2} ms in {} kinds, compute \
          queue {:.2} ms in {} kinds, {:.1} marks not taken (list full); the heaviest as ms a frame (stretches a \
@@ -1118,8 +1286,10 @@ pub(crate) fn report() {
         last_stage.len(),
         draws.join("; ")
     );
+    crate::compute_prof::report(frames);
     crate::framewaits::report(frames);
     crate::tablefill::report(frames);
+    crate::tablerepeat::report(frames);
     crate::descriptor::stage::ways::report(frames);
     if !stood.is_empty() {
         tracing::info!(

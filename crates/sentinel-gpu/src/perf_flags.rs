@@ -183,6 +183,80 @@ pub(crate) fn small_copy_batches() -> bool {
     )
 }
 
+/// A test's [`copies_beside`], on whichever thread asks.
+#[cfg(test)]
+pub(crate) static BESIDE_FOR_TEST: std::sync::Mutex<Option<bool>> = std::sync::Mutex::new(None);
+
+/// The copy worker sends while a submission is being prepared, in smaller
+/// batches, and lists that would carry next to nothing are not made
+/// (`crate::host::copywindow`, `SENTINEL_COPIES_BESIDE=1`). Off by default:
+/// not measured in the game yet.
+#[inline]
+pub(crate) fn copies_beside() -> bool {
+    #[cfg(test)]
+    if let Some(on) = *BESIDE_FOR_TEST.lock().unwrap() {
+        return on;
+    }
+    if let Some(on) = crate::ab::turned(crate::ab::Switch::CopiesBeside) {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_opt_in(
+        &ON,
+        "SENTINEL_COPIES_BESIDE",
+        "waiting copies sent beside a submission's preparation",
+    )
+}
+
+/// A test's [`submit_line`]: on.
+#[cfg(test)]
+pub(crate) static LINE_FOR_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A test's [`idle_feed`] and [`dry_copies`], on whichever thread asks.
+#[cfg(test)]
+pub(crate) static IDLE_FOR_TEST: std::sync::Mutex<Option<bool>> = std::sync::Mutex::new(None);
+
+/// Copies and texture uploads that wait for the next submission are sent
+/// while the graphics queue has nothing to run (`crate::host::idlefeed`,
+/// `SENTINEL_IDLE_FEED=1`). Off by default: its A/B in the game showed no
+/// change.
+#[inline]
+pub(crate) fn idle_feed() -> bool {
+    #[cfg(test)]
+    if let Some(on) = *IDLE_FOR_TEST.lock().unwrap() {
+        return on;
+    }
+    if let Some(on) = crate::ab::turned(crate::ab::Switch::IdleFeed) {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_opt_in(
+        &ON,
+        "SENTINEL_IDLE_FEED",
+        "waiting copies and textures sent while the graphics queue is dry",
+    )
+}
+
+/// A submission's last copies go on the graphics queue itself where it has
+/// nothing to run (`crate::host::idlefeed`, `SENTINEL_DRY_COPIES=1`). Off by
+/// default: frames took longer with it in its A/B in the game.
+#[inline]
+pub(crate) fn dry_copies() -> bool {
+    #[cfg(test)]
+    if let Some(on) = *IDLE_FOR_TEST.lock().unwrap() {
+        return on;
+    }
+    if let Some(on) = crate::ab::turned(crate::ab::Switch::DryCopies) {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_opt_in(
+        &ON,
+        "SENTINEL_DRY_COPIES",
+        "last copies on a dry graphics queue",
+    )
+}
+
 #[inline]
 pub(crate) fn opt_view_mirror() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -253,6 +327,57 @@ pub(crate) fn early_start() -> bool {
         &ON,
         "SENTINEL_EARLY_START",
         "long submissions sent in parts to a card with little to run",
+    )
+}
+
+/// The title's submissions, signals and presents are made by a thread of the
+/// layer's, in their order, and its calls return at once
+/// (`crate::submitline`, `SENTINEL_SUBMIT_LINE=1`). Off by default: its A/B
+/// in the game showed no change.
+#[inline]
+pub(crate) fn submit_line() -> bool {
+    #[cfg(test)]
+    if LINE_FOR_TEST.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
+    if let Some(on) = crate::ab::turned(crate::ab::Switch::SubmitLine) {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_opt_in(
+        &ON,
+        "SENTINEL_SUBMIT_LINE",
+        "submissions and presents made by a thread of the layer's",
+    )
+}
+
+/// What a bind reads of a pipeline is asked into the caches when the title
+/// sets it (`crate::bindahead`).
+#[inline]
+pub(crate) fn bind_ahead() -> bool {
+    if let Some(on) = crate::ab::turned(crate::ab::Switch::BindAhead) {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "SENTINEL_BIND_AHEAD",
+        "pipeline layouts fetched when a pipeline is set",
+    )
+}
+
+/// The staged views a table's list is about to take are asked into the
+/// caches some entries at a time (`crate::descriptor::stage::ahead`).
+#[inline]
+pub(crate) fn entries_ahead() -> bool {
+    if let Some(on) = crate::ab::turned(crate::ab::Switch::EntriesAhead) {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_opt_in(
+        &ON,
+        "SENTINEL_ENTRIES_AHEAD",
+        "staged views fetched some table entries at a time",
     )
 }
 

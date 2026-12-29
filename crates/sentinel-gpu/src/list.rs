@@ -147,10 +147,20 @@ const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 pub(crate) mod ownership_tests {
     use super::*;
 
-    struct TitleList { list: This, allocator: This }
+    pub(crate) struct TitleList { pub(crate) list: This, pub(crate) allocator: This }
 
     impl TitleList {
-        fn new() -> Self {
+        /// The title's own reset, and its close.
+        #[cfg(not(feature = "diagnostics"))]
+        pub(crate) fn reset(&self) {
+            assert_eq!(reset(self.list, self.allocator, std::ptr::null()), S_OK);
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        pub(crate) fn close(&self) {
+            assert_eq!(close(self.list), S_OK);
+        }
+
+        pub(crate) fn new() -> Self {
             assert!(crate::host::host().is_some(), "hardware adapter required through the GPU guard");
             let mut allocator = std::ptr::null();
             assert_eq!(create_allocator(std::ptr::null(), 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);

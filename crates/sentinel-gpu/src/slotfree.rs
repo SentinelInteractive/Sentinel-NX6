@@ -160,7 +160,10 @@ pub(crate) fn send() {
         return;
     }
     let frame = crate::frame::current();
-    let (started, finished) = (crate::host::started(), crate::host::finished());
+    // (With the title's submissions made by a thread of the layer's, a
+    // frame's lists may still wait on its line when the title begins the next
+    // frame: `due` counts them.)
+    let (started, finished) = (crate::submitline::due(), crate::host::finished());
     let mut ready = Vec::new();
     let mut early = 0u64;
     {

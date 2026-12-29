@@ -744,16 +744,24 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     PENDING_ANY.store(true, Relaxed);
 }
 
-/// The title submits `lists`, in this order, on the thread that presents:
-/// on the card's queue now, or held by their queue and run by the next
-/// present at the latest (`crate::queue::release_held`).
-pub(crate) fn submitted(lists: &[This]) {
+/// What was noted with lists as they were recorded, taken as they are
+/// submitted ([`take`]) and told once their submission's turn comes
+/// ([`submitted`]): the title may record the lists again meanwhile.
+#[derive(Default)]
+pub(crate) struct Taken {
+    cameras: Vec<Option<sentinel_plugin::facade::Camera>>,
+    inputs: Vec<Inputs>,
+}
+
+/// The title submits `lists`, in this order: what was noted with them.
+pub(crate) fn take(lists: &[This]) -> Taken {
+    let mut taken = Taken::default();
     if sentinel_plugin::facade::enabled() {
         let mut cameras = held(&FACADE_CAMERAS);
         for &list in lists {
             if let Some(i) = cameras.iter().position(|(key, _)| *key == list as usize) {
                 let (_, camera) = cameras.remove(i);
-                sentinel_plugin::facade::observe_camera(camera.map(|c| {
+                taken.cameras.push(camera.map(|c| {
                     sentinel_plugin::facade::Camera {
                         matrix: c.matrix,
                         fov_degrees: c.fov_degrees,
@@ -766,19 +774,42 @@ pub(crate) fn submitted(lists: &[This]) {
         }
     }
     if !PENDING_ANY.load(Relaxed) {
-        return;
+        return taken;
     }
     let mut pending = held(&PENDING);
     for &list in lists {
         if let Some(i) = pending.iter().position(|(k, _)| *k == list as usize) {
-            let (_, mut inputs) = pending.remove(i);
-            let mut submitted = held(&SUBMITTED);
-            // A dispatch no present took: its reset still counts.
-            inputs.reset |= submitted.as_ref().is_some_and(|earlier| earlier.reset);
-            *submitted = Some(inputs);
+            taken.inputs.push(pending.remove(i).1);
         }
     }
     PENDING_ANY.store(!pending.is_empty(), Relaxed);
+    taken
+}
+
+/// The lists `taken` came from are submitted, between the presents the title
+/// submitted them between: on the card's queue now, or held by their queue
+/// and run by the next present at the latest (`crate::queue::release_held`).
+pub(crate) fn submitted(taken: Taken) {
+    for camera in taken.cameras {
+        sentinel_plugin::facade::observe_camera(camera);
+    }
+    for mut inputs in taken.inputs {
+        let mut submitted = held(&SUBMITTED);
+        // A dispatch no present took: its reset still counts.
+        inputs.reset |= submitted.as_ref().is_some_and(|earlier| earlier.reset);
+        *submitted = Some(inputs);
+    }
+}
+
+/// Whether frames are generated, by the layer or a swap chain, or were as of
+/// the last present: presents are then paced and stay the title's own.
+pub(crate) fn generates() -> bool {
+    generated_each() != 0
+        || PACING.load(Relaxed)
+        || wanted().1 != 0
+        || crate::fsrfg::proxy_asked()
+        || crate::xefg::on()
+        || crate::xefg::presents()
 }
 
 /// What XeSS frame generation ([`crate::xefg`]) takes of the frame the title presents next: our copies of its depth

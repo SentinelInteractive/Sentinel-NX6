@@ -2521,6 +2521,9 @@ const LINGER_FRAMES: u64 = 2;
 /// [`LINGER_FRAMES`] frames have gone by ([`lingered`]).
 pub(crate) fn linger(handle: u64, hosted: Arc<Hosted>, number: u64) {
     add(LINGER_BEGUN, 1);
+    // The title may have made more submissions by then that wait their turn
+    // (`crate::submitline`); their lists read the slot as this one's do.
+    let number = number.max(crate::submitline::due());
     LINGER.lock().unwrap_or_else(|e| e.into_inner()).push((
         number,
         crate::frame::current(),
@@ -4038,6 +4041,23 @@ fn fed_check(resource: crate::object::This) {
 /// back).
 pub(crate) fn take_objects() -> Vec<ObjectUpload> {
     with_queue(|q| std::mem::take(&mut q.objects))
+}
+
+/// Whether anything waits for a drain ([`take`], [`take_objects`]), and if so
+/// whether every upload's bytes were read: a drain reads those that were not,
+/// or waits for the thread that does.
+pub(crate) fn waiting() -> Option<bool> {
+    with_queue(|q| {
+        let any = !(q.uploads.is_empty()
+            && q.mirrors.is_empty()
+            && q.unbind.is_empty()
+            && q.objects.is_empty());
+        any.then(|| {
+            q.uploads
+                .iter()
+                .all(|p| !matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading))
+        })
+    })
 }
 
 /// An upload a drain records.

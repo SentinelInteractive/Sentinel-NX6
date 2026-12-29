@@ -574,9 +574,105 @@ struct Pending {
     list: Vec<(usize, usize)>,
     set: crate::host::FastSet<(usize, usize)>,
     closed: crate::host::FastSet<(usize, usize)>,
+    /// The ranges with a snapshot (all but the closed ones) joined, start to
+    /// end, once looking through `list` for them has cost as much as joining
+    /// them ([`Pending::uncovered`]); none again when one is let go of.
+    held: Option<std::collections::BTreeMap<usize, usize>>,
+    /// The ranges looked through since `held` was let go of.
+    looked: usize,
 }
 
 impl Pending {
+    /// Takes `range` out of the closed ones: it has a snapshot from now on.
+    fn open(&mut self, range: (usize, usize)) {
+        if self.closed.remove(&range)
+            && let Some(held) = &mut self.held
+        {
+            join(held, range);
+        }
+    }
+
+    /// The parts of `range` that no declared range but itself holds with a
+    /// snapshot, in order of address.
+    fn uncovered(&mut self, range: (usize, usize)) -> Vec<(usize, usize)> {
+        if self.held.is_none() {
+            self.looked += self.list.len();
+            // Joining them sorts and hashes each: some 32 looks.
+            if self.looked <= 32 * self.list.len() || self.list.len() < 256 {
+                return self.uncovered_by_looking(range);
+            }
+            let mut all: Vec<_> = self
+                .list
+                .iter()
+                .filter(|r| !self.closed(r))
+                .copied()
+                .collect();
+            all.sort_unstable();
+            let mut joined: Vec<(usize, usize)> = Vec::new();
+            for (a, e) in all {
+                match joined.last_mut() {
+                    Some(last) if a <= last.1 => last.1 = last.1.max(e),
+                    _ => joined.push((a, e)),
+                }
+            }
+            self.held = Some(joined.into_iter().collect());
+        }
+        let held = self.held.as_ref().expect("just joined");
+        let (mut from, to) = range;
+        let mut parts = Vec::new();
+        if let Some((_, &e)) = held.range(..=from).next_back() {
+            from = from.max(e);
+        }
+        while from < to {
+            let Some((&a, &e)) = held.range(from..to).next() else {
+                parts.push((from, to));
+                break;
+            };
+            if from < a {
+                parts.push((from, a));
+            }
+            from = e;
+        }
+        parts
+    }
+
+    /// Declares `range`, not declared yet, as closed only.
+    fn push_closed(&mut self, range: (usize, usize)) {
+        if self.set.insert(range) {
+            self.list.push(range);
+            self.closed.insert(range);
+        }
+    }
+
+    fn uncovered_by_looking(&self, range: (usize, usize)) -> Vec<(usize, usize)> {
+        let mut parts = vec![range];
+        for &(a, e) in &self.list {
+            // (Most declared ranges lie elsewhere in the copy. A closed
+            // range has no bytes in the snapshot.)
+            if e <= range.0 || a >= range.1 || (a, e) == range || self.closed(&(a, e)) {
+                continue;
+            }
+            let mut rest = Vec::with_capacity(parts.len() + 1);
+            for (from, to) in parts {
+                if e <= from || a >= to {
+                    rest.push((from, to));
+                    continue;
+                }
+                if from < a {
+                    rest.push((from, a));
+                }
+                if e < to {
+                    rest.push((e, to));
+                }
+            }
+            parts = rest;
+            if parts.is_empty() {
+                break;
+            }
+        }
+        parts
+    }
+
     fn contains(&self, range: &(usize, usize)) -> bool {
         self.set.contains(range)
     }
@@ -584,11 +680,15 @@ impl Pending {
     fn push(&mut self, range: (usize, usize)) {
         if self.set.insert(range) {
             self.list.push(range);
+            if let Some(held) = &mut self.held {
+                join(held, range);
+            }
         }
     }
 
     fn retain(&mut self, mut keep: impl FnMut(&(usize, usize)) -> bool) {
         let (set, closed) = (&mut self.set, &mut self.closed);
+        let before = self.list.len();
         self.list.retain(|r| {
             let kept = keep(r);
             if !kept {
@@ -597,12 +697,29 @@ impl Pending {
             }
             kept
         });
+        if self.list.len() != before {
+            (self.held, self.looked) = (None, 0);
+        }
     }
 
     /// Whether `range` is declared only as closed ([`Shadow::closing`]).
     fn closed(&self, range: &(usize, usize)) -> bool {
         !self.closed.is_empty() && self.closed.contains(range)
     }
+}
+
+/// Adds `(a, e)` to `held`, ranges by start that neither meet nor overlap.
+fn join(held: &mut std::collections::BTreeMap<usize, usize>, (mut a, mut e): (usize, usize)) {
+    if a >= e {
+        return;
+    }
+    while let Some((&from, &to)) = held.range(..=e).next_back()
+        && to >= a
+    {
+        held.remove(&from);
+        (a, e) = (a.min(from), e.max(to));
+    }
+    held.insert(a, e);
 }
 
 impl std::ops::Deref for Pending {
@@ -2479,8 +2596,7 @@ impl Shadow {
         if pending.contains(&range) {
             return;
         }
-        pending.push(range);
-        pending.closed.insert(range);
+        pending.push_closed(range);
     }
 
     /// At submission, after the range's refresh: a submitted list's shaders
@@ -2492,6 +2608,7 @@ impl Shadow {
     /// memory (fresh snapshots cost ~2.3 million page faults per world
     /// frame).
     pub(crate) fn writing(&self, address: usize, len: usize) {
+        let _prof = crate::compute_prof::span(crate::compute_prof::SHADOW_WRITING);
         *self.clean_span.lock().unwrap_or_else(|e| e.into_inner()) = None;
         if self.owned {
             return;
@@ -2517,11 +2634,8 @@ impl Shadow {
         // Dispatches declare the same ranges thousands of times. A range
         // declared closed only (`closing`) has no snapshot yet: it gets one
         // now, as a range shaders write.
-        if pending.contains(&range) {
-            if !pending.closed(&range) || self.card.is_some() {
-                return;
-            }
-            pending.closed.remove(&range);
+        if pending.contains(&range) && (!pending.closed(&range) || self.card.is_some()) {
+            return;
         }
         // In the card's memory: no snapshot. What shaders wrote is found on
         // the card (`Host::card_before` reads the declared ranges from the
@@ -2533,30 +2647,13 @@ impl Shadow {
         // The parts no declared range holds yet: their bytes are taken now,
         // just after the range's refresh (a part declared earlier has not
         // been refreshed since, and keeps the bytes taken then).
-        let mut parts = vec![self.inside(address, len)];
-        for &(a, e) in pending.iter() {
-            // (Most declared ranges lie elsewhere in the copy. A closed
-            // range has no bytes in the snapshot.)
-            if e <= address || a >= address + len || (a, e) == range || pending.closed(&(a, e)) {
-                continue;
-            }
-            let (a, e) = self.inside(a, e - a);
-            let mut rest = Vec::with_capacity(parts.len() + 1);
-            for (from, to) in parts {
-                if e <= from || a >= to {
-                    rest.push((from, to));
-                    continue;
-                }
-                if from < a {
-                    rest.push((from, a));
-                }
-                if e < to {
-                    rest.push((e, to));
-                }
-            }
-            parts = rest;
-        }
+        let parts: Vec<(usize, usize)> = pending
+            .uncovered(range)
+            .into_iter()
+            .map(|(from, to)| self.inside(from, to - from))
+            .collect();
         pending.push(range);
+        pending.open(range);
         let taken: usize = parts
             .iter()
             .map(|&(from, to)| to.saturating_sub(from))
@@ -4408,8 +4505,7 @@ pub(crate) fn close_for_test(shadow: &Arc<Shadow>, diffed: bool) {
 fn upload_changed(shadow: &Arc<Shadow>, sent: &mut crate::sentbytes::Sent) -> bool {
     // SAFETY: the object lies in a heap of the title's committed for the run
     // (asked by the caller).
-    let Some(changed) =
-        (unsafe { sent.changed(shadow.start as *const u8, shadow.len as usize) })
+    let Some(changed) = (unsafe { sent.changed(shadow.start as *const u8, shadow.len as usize) })
     else {
         return false;
     };
@@ -4630,6 +4726,12 @@ fn owned_upload_held(
 /// submission ([`owned_sends`]).
 pub(crate) fn owned_sends_waiting() -> bool {
     OWNED_WAITING.load(Ordering::Acquire)
+}
+
+/// Whether the uploads waiting are next to nothing (`crate::host::copywindow`).
+pub(crate) fn few_owned_sends() -> bool {
+    let sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+    crate::host::copywindow::few(sends.sends.iter().map(|send| send.len + send.tail))
 }
 
 /// The uploads waiting, in the order they were made, taken by submission
@@ -6103,6 +6205,88 @@ mod window_reach_tests {
         // One that ends below the buffer does not.
         assert!(!reaches_taken(ask, ask + 0x100, window_end, false));
         assert!(untake(taken as usize));
+    }
+}
+
+#[cfg(test)]
+mod pending_tests {
+    use super::Pending;
+
+    /// Ranges declared, closed, opened and let go of at random: the parts of a range nothing
+    /// declared holds are the bytes no open range holds, whichever way they are found.
+    #[test]
+    fn uncovered_parts_are_the_bytes_no_open_range_holds() {
+        const SPAN: usize = 4096;
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut below = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let (mut p, mut joined) = (Pending::default(), 0);
+        for step in 0..6000 {
+            let from = below(SPAN - 40);
+            let range = (from, from + 1 + below(39));
+            let mut held = [false; SPAN];
+            for r in p.list.iter().filter(|r| !p.closed(r) && **r != range) {
+                held[r.0..r.1].fill(true);
+            }
+            if p.contains(&range) && !p.closed(&range) {
+                continue;
+            }
+            if below(4) == 0 {
+                p.push_closed(range);
+                continue;
+            }
+            let parts = p.uncovered(range);
+            assert_eq!(parts, p.uncovered_by_looking(range));
+            assert!(parts.iter().all(|r| r.0 < r.1) && parts.is_sorted());
+            for at in range.0..range.1 {
+                assert_eq!(
+                    parts.iter().any(|r| (r.0..r.1).contains(&at)),
+                    !held[at],
+                    "step {step}"
+                );
+            }
+            joined += usize::from(p.held.is_some());
+            p.push(range);
+            p.open(range);
+            if below(1500) == 0 {
+                let cut = below(SPAN);
+                p.retain(|r| r.0 > cut);
+            }
+        }
+        assert!(joined > 1000, "the joined ranges were asked {joined} times");
+    }
+
+    #[test]
+    #[ignore = "a measurement"]
+    fn bench_uncovered() {
+        for n in [100usize, 1000, 4000] {
+            let ranges: Vec<_> = (0..n)
+                .map(|i| (i * 7919 % n * 256, i * 7919 % n * 256 + 300))
+                .collect();
+            let run = |looking: bool| {
+                let start = std::time::Instant::now();
+                let mut p = Pending::default();
+                for &r in &ranges {
+                    let parts = if looking {
+                        p.uncovered_by_looking(r)
+                    } else {
+                        p.uncovered(r)
+                    };
+                    std::hint::black_box(parts);
+                    p.push(r);
+                }
+                start.elapsed()
+            };
+            println!(
+                "{n} ranges: looking {:?}, joined {:?}",
+                run(true),
+                run(false)
+            );
+        }
     }
 }
 

@@ -95,7 +95,7 @@
 //! reads them (a build, a structure copy, the passes that write a copy of positions or an
 //! instance array).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -2055,6 +2055,7 @@ impl Drop for Remake {
 /// (an in-place rebuild changes what a top level holds). False before [`Ready`] is made: the
 /// dispatch is dropped (counted for `hash`).
 pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
+    let _prof = crate::compute_prof::span(crate::compute_prof::HEAP_STRUCTURES);
     if made().is_none() {
         count(hash, P_DROPPED);
         return false;
@@ -2065,6 +2066,7 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
         .as_ref()
         .map(|s| s.by_handle.iter().map(|(&h, &(t, _))| (h, t)).collect())
         .unwrap_or_default();
+    crate::compute_prof::amount(crate::compute_prof::HEAP_STRUCTURES, entries.len() as u64);
     let stale: Vec<u64> = entries
         .iter()
         .filter(|&&(h, t)| crate::descriptor::structure_view_at(h) != Some(t))
@@ -2087,7 +2089,7 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
     for handle in unmade {
         crate::descriptor::remake(handle, crate::descriptor::host::By::Write);
     }
-    let mut titles: Vec<u64> = Vec::new();
+    let mut titles = crate::host::FastSet::<u64>::default();
     let mut shown = 0usize;
     if let Some(s) = heap_slots().as_ref() {
         for (title, now) in s.by_handle.values() {
@@ -2099,9 +2101,7 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
                     keep_holds(list, holds);
                 }
             }
-            if !titles.contains(title) {
-                titles.push(*title);
-            }
+            titles.insert(*title);
         }
     }
     if let Some(m) = map().as_ref() {
@@ -2180,13 +2180,36 @@ pub(crate) fn counters() -> Option<u64> {
     made().map(|r| unsafe { r.counts.GetGPUVirtualAddress() })
 }
 
+/// The programs something was said of, each once. A bind asks it for a program it has
+/// already said nearly always: that takes the lock shared and looks the program up by hash.
+struct Said(std::sync::RwLock<Option<HashSet<Box<str>>>>);
+
+impl Said {
+    const fn new() -> Self {
+        Self(std::sync::RwLock::new(None))
+    }
+
+    /// Whether `hash` is asked for the first time.
+    fn first(&self, hash: &str) -> bool {
+        let known =
+            |said: &Option<HashSet<Box<str>>>| said.as_ref().is_some_and(|s| s.contains(hash));
+        if known(&self.0.read().unwrap_or_else(|e| e.into_inner())) {
+            return false;
+        }
+        self.0
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_default()
+            .insert(hash.into())
+    }
+}
+
 /// A listed program bound with its walks (its translation without queries).
 pub(crate) fn walks_bound(hash: &str) {
+    let _prof = crate::compute_prof::span(crate::compute_prof::WALKS_BOUND);
     count(hash, P_WALKS_BOUND);
-    static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-    if !said.iter().any(|h| h == hash) {
-        said.push(hash.to_owned());
+    static SAID: Said = Said::new();
+    if SAID.first(hash) {
         tracing::warn!(
             hash,
             "host ray tracing: a program with query sites runs with its walks (its translation says why)"
@@ -2200,30 +2223,29 @@ pub(crate) fn walks_bound(hash: &str) {
 /// builds a structure. The first of each program is said once; diagnostics builds count the
 /// dispatches by program for the report.
 pub(crate) fn walks_unbuilt(hash: &str) {
-    {
-        static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
-        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-        if !said.iter().any(|h| h == hash) {
-            said.push(hash.to_owned());
-            tracing::warn!(
-                hash,
-                "host ray tracing: a program runs with its walks of the console's structures, which nothing builds"
-            );
-        }
+    let _prof = crate::compute_prof::span(crate::compute_prof::WALKS_UNBUILT);
+    static SAID: Said = Said::new();
+    if SAID.first(hash) {
+        crate::compute_prof::amount(crate::compute_prof::WALKS_UNBUILT, 1);
+        tracing::warn!(
+            hash,
+            "host ray tracing: a program runs with its walks of the console's structures, which nothing builds"
+        );
     }
     #[cfg(feature = "diagnostics")]
     {
         let mut u = UNBUILT.lock().unwrap_or_else(|e| e.into_inner());
-        match u.iter_mut().find(|e| e.0 == hash) {
-            Some(e) => e.1 += 1,
-            None => u.push((hash.to_owned(), 1)),
+        let u = u.get_or_insert_default();
+        match u.get_mut(hash) {
+            Some(n) => *n += 1,
+            None => _ = u.insert(hash.to_owned(), 1),
         }
     }
 }
 
 /// [`walks_unbuilt`]'s dispatches since the last report: program, count.
 #[cfg(feature = "diagnostics")]
-static UNBUILT: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
+static UNBUILT: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 
 // ---- the hooks ----
 
@@ -5594,7 +5616,13 @@ pub(crate) fn report(frames: f64) {
          {dispatches}, with no slot showing one {none_shown}"
     );
     {
-        let mut unbuilt = std::mem::take(&mut *UNBUILT.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut unbuilt: Vec<(String, u64)> = UNBUILT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
         unbuilt.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         let walks = {
             let text: Vec<String> = unbuilt

@@ -16,6 +16,7 @@
 //! `present` (swap chain).
 
 pub mod ab;
+mod bindahead;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
@@ -30,6 +31,7 @@ pub mod capture;
 pub mod cardmem;
 mod cardmirror;
 pub mod cardzones;
+pub(crate) mod compute_prof;
 pub mod console;
 #[cfg(feature = "diagnostics")]
 mod constcheck;
@@ -44,6 +46,7 @@ mod draw;
 pub mod dxgi;
 pub mod fence;
 pub mod ffx;
+pub mod fastlight;
 mod fillclose;
 mod finals;
 mod formatviews;
@@ -119,8 +122,10 @@ mod staging;
 mod stall;
 pub mod streamed;
 mod submit_scratch;
+mod submitline;
 mod submitzones;
 pub mod tablefill;
+mod tablerepeat;
 /// Diagnostics: the slots a material's texture-index table names, by what each names.
 #[cfg(feature = "diagnostics")]
 pub mod tableslots;
@@ -145,6 +150,13 @@ pub use host::{
     on_report,
 };
 pub use hostmem::title_wc_heap;
+
+/// For the runtime's processor profile: frames presented, and whether the
+/// graphics queue has run everything it was sent.
+pub fn frame_state() -> (u64, bool) {
+    (queue::presented(), host::idlefeed::is_dry())
+}
+
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`sentinel-hle` xmem): `f`, a call
 /// that maps (`unmap` false) or takes away (true) a view of title memory,

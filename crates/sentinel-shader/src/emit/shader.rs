@@ -64,6 +64,10 @@ pub const VIEW_SIGNED: u32 = 1 << 30;
 /// there instead.
 pub const SLOT_SHIFTS: u8 = 253;
 
+/// The last byte a raw buffer access may begin at: `op` takes every offset
+/// down to it (a buffer reaches no 2 GiB, so what lies past it is outside).
+pub(super) const RAW_LAST: u32 = 0x7fff_ffc0;
+
 /// The [`SLOT_SHIFTS`] dword of a host view heap slot that shows a host
 /// ray-tracing structure (`sentinel_gpu::rt::show`), and of no other slot. A
 /// replacement that picks a structure from the view heap by a slot it reads
@@ -220,6 +224,9 @@ pub(crate) mod flags {
     /// ForceEarlyDepthStencil (no `SFI0` bit).
     pub const EARLY_DEPTH: u64 = 1 << 3;
     pub const STENCIL_REF: u64 = 1 << 11;
+    /// Arithmetic on `half` and `i16` as such: "low precision present" and "use native
+    /// low precision" (`Lower::half_result`).
+    pub const NATIVE_HALVES: u64 = 1 << 5 | 1 << 23;
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
     pub const WAVE_OPS: u64 = 1 << 19;
     pub const BARYCENTRICS: u64 = 1 << 22;
@@ -502,7 +509,7 @@ impl Shader {
                 let most = if matches!(opcode, 68 | 69) {
                     0x07ff_ffff
                 } else {
-                    0x7fff_ffc0
+                    RAW_LAST
                 };
                 let i32t = self.t.i32;
                 if args.len() > at && self.m.type_of(args[at]) == i32t {
@@ -876,7 +883,20 @@ impl Shader {
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
-        let passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        let mut passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        // A pixel program's first lane may be a helper; no other stage has
+        // such a program.
+        if self.threads.is_none() || self.mesh.is_some() {
+            passes &= !super::bitcode::opt::BRANCHES;
+        }
+        // Only in the programs that read every index of the first lane, and for a compiler
+        // whose output was looked at (that of `ordered_zeros`; RX 6000's was not).
+        if !self.pixel || !super::ordered_zeros() {
+            passes &= !super::bitcode::opt::SCALARS;
+        }
+        if !super::ordered_zeros() {
+            passes &= !super::bitcode::opt::ZEROS;
+        }
         if passes != 0 {
             self.m.optimise(passes);
             let used = self.m.usage();
@@ -1240,6 +1260,9 @@ impl Shader {
         }
         if self.flags & flags::INT64 != 0 {
             features |= 0x8000;
+        }
+        if self.flags & flags::NATIVE_HALVES != 0 {
+            features |= 0x4_0000;
         }
         if self.flags & flags::BARYCENTRICS != 0 {
             features |= 0x2_0000;

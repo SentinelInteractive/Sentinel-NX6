@@ -1029,7 +1029,10 @@ mod tests {
     #[test]
     #[ignore = "offline: SENTINEL_LIST_BENCH_DIR is a private, populated pipeline cache"]
     fn dump_translations_for_an_amd_host() {
-        use sentinel_shader::emit::{set_host_amd, set_host_max_wave, set_host_rdna2, translate};
+        use sentinel_shader::emit::{
+            set_host_amd, set_host_max_wave, set_host_native_halves, set_host_ordered_zeros,
+            set_host_rdna2, translate,
+        };
         let (Some(dir), Some(out)) = (
             std::env::var_os("SENTINEL_LIST_BENCH_DIR"),
             std::env::var_os("SENTINEL_DUMP_OUT"),
@@ -1040,6 +1043,8 @@ mod tests {
         std::fs::create_dir_all(&out).unwrap();
         set_host_amd(true);
         set_host_rdna2(false);
+        set_host_native_halves(true);
+        set_host_ordered_zeros(true);
         // SENTINEL_DUMP_WAVE=32 translates as with `wave_lanes = 32` (the RX 9000 workaround).
         let wave = std::env::var("SENTINEL_DUMP_WAVE")
             .ok()

@@ -139,6 +139,12 @@ pub(crate) struct Translated {
 }
 
 impl Shader {
+    /// Where the translation is kept, or its quad mask variant's: what a
+    /// bind looks at first (`crate::bindahead`).
+    pub(crate) fn translation(&self, quad: bool) -> &OnceLock<Option<Translated>> {
+        if quad { &self.quad } else { &self.translated }
+    }
+
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
@@ -603,6 +609,16 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
         return None;
     }
     make::ready(&pipeline(this).host)
+}
+
+/// Fetches what a bind of a title pipeline will read of its host pipeline,
+/// if that is made (`crate::bindahead`). Asks for nothing to be made.
+pub(crate) fn fetch(this: This) {
+    if !this.is_null()
+        && let Some(p) = make::made(&pipeline(this).host)
+    {
+        crate::bindahead::fetch(p.lines());
+    }
 }
 
 /// The quad mask variant of a title pipeline's host pipeline: its pixel

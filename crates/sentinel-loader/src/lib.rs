@@ -28,6 +28,7 @@ mod crash;
 mod detour;
 mod hooks;
 mod image_cache;
+mod cpuprofile;
 pub mod prepare;
 mod relocate;
 mod replay;
@@ -44,6 +45,7 @@ pub use after::call_after;
 pub use crash::{
     locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
 };
+pub use cpuprofile::sample_cpu;
 pub use detour::{DetourError, call_site, call_stub, detour, jump_stub, near_data, patch, replace};
 pub use hooks::{watchdog_heartbeat, watchdog_quit_flag};
 pub use prepare::{PrepareError, PreparedImage, prepare};

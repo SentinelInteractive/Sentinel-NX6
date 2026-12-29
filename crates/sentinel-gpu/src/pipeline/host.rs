@@ -565,7 +565,8 @@ pub(crate) struct HostPipeline {
     /// as the title gives them, three vertices a rectangle.
     pub(crate) rects: bool,
     /// Its shaders, for reports of slow submissions.
-    pub(crate) name: String,
+    /// Shared with the lists that bind it (`HostList::keep_pipeline`).
+    pub(crate) name: std::sync::Arc<str>,
     /// Its depth, stencil, cull and blend state in short, for the frame
     /// listing (empty for compute).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -575,12 +576,19 @@ pub(crate) struct HostPipeline {
     /// (`crate::draw::State::quad_class`).
     pub(crate) samples: u32,
     pub(crate) sample_mask: u32,
+    /// Its draws are shaded at every pixel whatever their targets
+    /// (`crate::fastlight`): the title's tiled deferred lighting.
+    pub(crate) full_rate: bool,
+    /// Whether its first coarse draw was logged.
+    pub(crate) coarse_seen: std::sync::Once,
     /// A quad mask variant (`super::quad_pipeline`) of a title pipeline with
     /// no pixel stage, which it was given (`super::quad_mask_stage`).
     pub(crate) quad_stage: bool,
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
+    /// The memory a bind reads of it ([`HostPipeline::lines`]).
+    lines: std::sync::OnceLock<Box<[usize]>>,
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -594,7 +602,54 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
     None
 }
 
+/// Whether the vertex program is one of those whose draws stay at full rate.
+fn full_rate(shaders: &[Arc<Shader>]) -> bool {
+    if !crate::fastlight::shading() {
+        return false;
+    }
+    let full = shaders
+        .iter()
+        .any(|s| s.stage == "vertex" && crate::fastlight::full_rate(&s.container));
+    if full {
+        tracing::info!(?shaders, "fast lighting: tiled lighting, kept at every pixel");
+    }
+    full
+}
+
 impl HostPipeline {
+    /// The cache lines a bind reads of the pipeline, in about the order it
+    /// reads them (`crate::bindahead`), found at the first call: nothing of
+    /// a made pipeline moves or changes.
+    pub(crate) fn lines(&self) -> &[usize] {
+        self.lines.get_or_init(|| {
+            let mut lines = crate::bindahead::Lines::default();
+            lines.one(self);
+            lines.of(&self.stages);
+            for stage in &self.stages {
+                let t = stage.translated();
+                lines.one(stage.shader.translation(stage.quad));
+                lines.one(&t.stores);
+                lines.one(&t.host.half_views);
+                lines.one(&t.host.user_data);
+                lines.of(&stage.plan.tables);
+                lines.of(&t.host.user_data);
+                for table in &stage.plan.tables {
+                    lines.of(&table.named_bits);
+                    lines.of(&table.slot_bits);
+                    lines.of(&table.named);
+                    lines.of(&table.halves);
+                    lines.of(&table.half_dwords);
+                    lines.of(&table.indexed);
+                }
+                lines.of(&stage.root_cbvs);
+                lines.of(&stage.root_srvs);
+                lines.of(&stage.root_uavs);
+                lines.of(&stage.plan.table_used);
+            }
+            lines.done()
+        })
+    }
+
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`).
@@ -863,15 +918,18 @@ impl HostPipeline {
                 pso,
                 root,
                 stages: bound,
-                name: format!("{shaders:?}"),
+                name: format!("{shaders:?}").into(),
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
                 state: String::new(),
                 samples: 1,
                 sample_mask: u32::MAX,
+                full_rate: false,
+                coarse_seen: std::sync::Once::new(),
                 quad_stage: false,
                 card_name: std::sync::OnceLock::new(),
+                lines: std::sync::OnceLock::new(),
             });
         }
         let Some(g) = g else {
@@ -938,15 +996,18 @@ impl HostPipeline {
                 pso,
                 root,
                 stages: bound,
-                name: format!("{shaders:?}"),
+                name: format!("{shaders:?}").into(),
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
                 state: String::new(),
                 samples: g.samples.Count.max(1),
                 sample_mask: g.sample_mask,
+                full_rate: full_rate(shaders),
+                coarse_seen: std::sync::Once::new(),
                 quad_stage: quad_stage.is_some(),
                 card_name: std::sync::OnceLock::new(),
+                lines: std::sync::OnceLock::new(),
             });
         }
 
@@ -1077,14 +1138,17 @@ impl HostPipeline {
             pso,
             root,
             stages: bound,
-            name: format!("{shaders:?}"),
+            name: format!("{shaders:?}").into(),
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),
             samples: g.samples.Count.max(1),
             sample_mask: g.sample_mask,
+            full_rate: full_rate(shaders),
+            coarse_seen: std::sync::Once::new(),
             quad_stage: quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
+            lines: std::sync::OnceLock::new(),
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {

@@ -1,8 +1,12 @@
 //! Title patches placed before any title thread runs, for build 1.0.2.1
 //! only: the three spin fixes (default on, `SENTINEL_TITLE_SPIN_FIXES`), the
-//! optional fence wait (`SENTINEL_TITLE_FENCE_WAIT=1`, default off) and the
+//! optional fence wait (`SENTINEL_TITLE_FENCE_WAIT=1`, default off), the
 //! optional 128 recording constant blocks (`SENTINEL_RECORDING_BLOCKS=1`,
-//! default off). Constants and pure logic are in `sentinel_game`. Ported from
+//! default off) and the long recording tasks first
+//! (`SENTINEL_LONG_TASKS_FIRST=1`, default off; ours, not PengVIn's), the
+//! distant sun shadows without small casters (`SENTINEL_FAST_LIGHTING`, default
+//! off) and the fog in fewer pixels (`SENTINEL_REDUCED_FOG=1`, default off).
+//! Constants and pure logic are in `sentinel_game`. Ported from
 //! PengVIn (`crates/pengvin-game/src/spin_fixes.rs`, `fence_polls.rs`,
 //! `recording_threads/blocks.rs`), GPL-3.0-or-later.
 //!
@@ -10,11 +14,13 @@
 //! left alone and a warning names it.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
+use sentinel_game::fast_lighting;
 use sentinel_game::fence_poll;
 use sentinel_game::recording_blocks;
 use sentinel_game::spin_fixes::{self, SpinFixes, frameheap};
+use sentinel_game::task_order;
 
 enum Outcome {
     Placed,
@@ -79,6 +85,114 @@ pub fn install(blake3_hex: &str, base: usize, size: usize) {
         report("recording constant blocks", unsafe {
             recording_blocks(base, size)
         });
+    }
+    let tasks_text = std::env::var("SENTINEL_LONG_TASKS_FIRST").ok();
+    if sentinel_gpu::ab::long_tasks_first().is_some() || task_order::opted_in(tasks_text.as_deref())
+    {
+        // SAFETY: mapped image, no title thread runs yet.
+        report("long recording tasks first", unsafe {
+            long_tasks_first(base, size)
+        });
+    }
+    if sentinel_gpu::fastlight::shadows_wanted() {
+        // SAFETY: mapped image, no title thread runs yet.
+        report("distant shadows without small casters", unsafe {
+            fast_shadows(base, size)
+        });
+    }
+    if std::env::var("SENTINEL_REDUCED_FOG").is_ok_and(|v| matches!(v.trim(), "1" | "on")) {
+        // SAFETY: mapped image, no title thread runs yet.
+        report("fog in fewer pixels", unsafe { reduced_fog(base, size) });
+    }
+}
+
+static CASCADES_OFF: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of the builder's call of its mode test, whose frame holds the
+/// record and the cascade count: those two go on as further arguments. (The
+/// 8 more is the call's return address.)
+#[unsafe(naked)]
+unsafe extern "win64" fn before_publish(_mode: u32) -> u8 {
+    core::arch::naked_asm!(
+        "mov rdx, rsi",
+        "lea r8, [rsp + 0xE8]",
+        "jmp {}",
+        sym publish
+    );
+}
+
+unsafe extern "win64" fn publish(mode: u32, record: *mut u8, cascades: *const i32) -> u8 {
+    static BUILT: AtomicU64 = AtomicU64::new(0);
+    // SAFETY: the function the call named, with its argument; set before the
+    // call was aimed here.
+    let off = unsafe {
+        std::mem::transmute::<usize, extern "win64" fn(u32) -> u8>(
+            CASCADES_OFF.load(Ordering::Relaxed),
+        )
+    }(mode);
+    // SAFETY: the builder's own record and count, which it still writes.
+    unsafe {
+        if off != 0 || !fast_lighting::has_outer(*cascades) {
+            return off;
+        }
+        let at = fast_lighting::CUTOFFS.map(|offset| record.add(offset).cast::<f32>());
+        let had = at.map(|cutoff| cutoff.read());
+        let on = sentinel_gpu::fastlight::shadows_now();
+        let given = if on { fast_lighting::scaled(had) } else { had };
+        for (cutoff, value) in at.iter().zip(given) {
+            cutoff.write(value);
+        }
+        // (A later one too: the builder must write them anew each time.)
+        if matches!(BUILT.fetch_add(1, Ordering::Relaxed), 0 | 5_000 | 20_000) {
+            tracing::info!(cascades = *cascades, on, ?had, ?given, "fast lighting: sun shadow cutoffs");
+        }
+    }
+    off
+}
+
+/// # Safety
+/// As [`install`].
+unsafe fn fast_shadows(base: usize, size: usize) -> Outcome {
+    let old = recording_blocks::call_bytes(
+        fast_lighting::PUBLISH_CALL,
+        fast_lighting::PUBLISH_FUNCTION,
+    );
+    // SAFETY: the caller's promise.
+    if !unsafe { holds(base, size, fast_lighting::PUBLISH_CALL, &old) } {
+        return Outcome::Differs;
+    }
+    CASCADES_OFF.store(base + fast_lighting::PUBLISH_FUNCTION, Ordering::Relaxed);
+    // SAFETY: the compared call is whole instructions; the hook keeps the
+    // callee's signature and calls it; nothing runs the title yet.
+    match unsafe {
+        sentinel_loader::call_site(
+            base + fast_lighting::PUBLISH_CALL,
+            &old,
+            before_publish as *const () as usize,
+        )
+    } {
+        Ok(()) => Outcome::Placed,
+        Err(e) => Outcome::Failed(format!("the call could not be replaced: {e}")),
+    }
+}
+
+/// # Safety
+/// As [`install`].
+unsafe fn reduced_fog(base: usize, size: usize) -> Outcome {
+    // SAFETY: the caller's promise.
+    if !unsafe { holds(base, size, fast_lighting::FOG_SHARE_AT, &fast_lighting::FOG_SHARE) } {
+        return Outcome::Differs;
+    }
+    // SAFETY: whole instructions, compared above; nothing runs the title yet.
+    match unsafe {
+        sentinel_loader::patch(
+            base + fast_lighting::FOG_SHARE_AT,
+            &fast_lighting::FOG_SHARE,
+            &fast_lighting::fog_quarter(),
+        )
+    } {
+        Ok(()) => Outcome::Placed,
+        Err(e) => Outcome::Failed(format!("the system would not make it writable: {e}")),
     }
 }
 
@@ -354,5 +468,281 @@ unsafe fn recording_blocks(base: usize, size: usize) -> Outcome {
             blocks.store(0, Ordering::Relaxed);
             Outcome::Failed(format!("the share call could not be replaced: {e}"))
         }
+    }
+}
+
+static TASKS_BASE: OnceLock<usize> = OnceLock::new();
+
+/// What became of the two long tasks since the last report, in the turns in
+/// which they keep their places and in those in which they go ahead.
+static TASKS: [[LongTask; 2]; 2] = [const { [const { LongTask::NEW }; 2] }; 2];
+/// The turn and the time each was queued last (`microseconds << 1 | turn`).
+static TASK_QUEUED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+struct LongTask {
+    runs: AtomicU64,
+    ahead: AtomicU64,
+    /// The phase it stood behind last (its entry in the image).
+    behind: AtomicU64,
+    waited_us: AtomicU64,
+    ran_us: AtomicU64,
+    /// Cycles its thread ran for it, and the clock's in that time.
+    ran_cycles: AtomicU64,
+    clock_cycles: AtomicU64,
+}
+
+impl LongTask {
+    const NEW: Self = Self {
+        runs: AtomicU64::new(0),
+        ahead: AtomicU64::new(0),
+        behind: AtomicU64::new(0),
+        waited_us: AtomicU64::new(0),
+        ran_us: AtomicU64::new(0),
+        ran_cycles: AtomicU64::new(0),
+        clock_cycles: AtomicU64::new(0),
+    };
+
+    /// The means since the last call, as a report's words.
+    fn take(&self) -> String {
+        let taken = |v: &AtomicU64| v.swap(0, Ordering::Relaxed);
+        let runs = taken(&self.runs);
+        let (ran, clock) = (taken(&self.ran_cycles), taken(&self.clock_cycles));
+        let mean = |sum: u64, by: f64| sum as f64 / by / runs.max(1) as f64;
+        format!(
+            "runs={runs} ahead={:.1} behind=+{:#x} waited_ms={:.2} ran_ms={:.2} on_cpu={:.1}%",
+            mean(taken(&self.ahead), 1.0),
+            taken(&self.behind),
+            mean(taken(&self.waited_us), 1000.0),
+            mean(taken(&self.ran_us), 1000.0),
+            ran as f64 * 100.0 / clock.max(1) as f64,
+        )
+    }
+}
+
+fn tasks_clock_us() -> u64 {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_micros() as u64
+}
+
+/// The cycles this thread has run, and the processor's clock: Windows
+/// counts the first in the second's cycles, so that their ratio over a
+/// stretch is the part of it the thread was not waiting (for the title's
+/// constant blocks, a lock, a processor).
+fn thread_cycles() -> (u64, u64) {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn QueryThreadCycleTime(thread: isize, cycles: *mut u64) -> i32;
+    }
+    let mut ran = 0;
+    // SAFETY: -2 is the calling thread's own handle; the count is ours.
+    unsafe {
+        QueryThreadCycleTime(-2, &mut ran);
+        (ran, std::arch::x86_64::_rdtsc())
+    }
+}
+
+/// The entry in the image of the phase `task` runs.
+///
+/// # Safety
+/// `task` is a task of the title's that is queued or was just taken: it
+/// names a phase, whose function is its second word (`task_order::RUN`).
+unsafe fn task_phase(base: usize, task: usize) -> usize {
+    // SAFETY: the caller's promise.
+    unsafe {
+        let phase = (task as *const usize).read();
+        ((phase + task_order::PHASE_FUNCTION) as *const usize)
+            .read()
+            .wrapping_sub(base)
+    }
+}
+
+/// In place of the call that runs a task a recording thread took: the call,
+/// timed if the task is a long one.
+extern "win64" fn task_run(task: usize, context: usize, async_context: usize) {
+    let Some(&base) = TASKS_BASE.get() else {
+        // (Never: set before the call is aimed here.)
+        std::process::abort();
+    };
+    // SAFETY: the function the call named, with its signature.
+    let run = unsafe {
+        std::mem::transmute::<usize, extern "win64" fn(usize, usize, usize)>(
+            base + task_order::RUN_TASK_FUNCTION,
+        )
+    };
+    // SAFETY: the task the title is about to run.
+    let phase = unsafe { task_phase(base, task) };
+    let Some(which) = task_order::LONG.iter().position(|&rva| rva == phase) else {
+        return run(task, context, async_context);
+    };
+    let (begun, before) = (tasks_clock_us(), thread_cycles());
+    run(task, context, async_context);
+    let (ended, after) = (tasks_clock_us(), thread_cycles());
+    let queued = TASK_QUEUED[which].load(Ordering::Relaxed);
+    let sums = &TASKS[(queued & 1) as usize][which];
+    sums.waited_us
+        .fetch_add(begun.saturating_sub(queued >> 1), Ordering::Relaxed);
+    sums.ran_us.fetch_add(ended - begun, Ordering::Relaxed);
+    sums.ran_cycles
+        .fetch_add(after.0.saturating_sub(before.0), Ordering::Relaxed);
+    sums.clock_cycles
+        .fetch_add(after.1.saturating_sub(before.1), Ordering::Relaxed);
+    sums.runs.fetch_add(1, Ordering::Relaxed);
+    static RUNS: AtomicU64 = AtomicU64::new(0);
+    if which == 0 && RUNS.fetch_add(1, Ordering::Relaxed) % 600 == 599 {
+        for (turn, [first, second]) in ["off", "on"].iter().zip(&TASKS) {
+            tracing::info!(
+                "long tasks {turn}: +{:#x} {}; +{:#x} {}",
+                task_order::LONG[0],
+                first.take(),
+                task_order::LONG[1],
+                second.take()
+            );
+        }
+    }
+}
+
+/// In place of the unlock of the title's ring of recording tasks where a
+/// task was just queued: the move of a long one, then the unlock.
+extern "win64" fn task_queued(lock: usize) {
+    let Some(&base) = TASKS_BASE.get() else {
+        // (Never: set before the call is aimed here.)
+        std::process::abort();
+    };
+    let on = sentinel_gpu::ab::long_tasks_first().unwrap_or(true);
+    // SAFETY: the title's ring and its two words, which it reads and writes
+    // only in this lock, held by this thread until the unlock below; a task
+    // in the ring lives until its batch has been waited for.
+    unsafe {
+        let ring = &mut *((base + task_order::RING) as *mut [usize; task_order::RING_LEN]);
+        let tail = ((base + task_order::TAIL) as *const u32).read() as usize;
+        let count = ((base + task_order::COUNT) as *const u32).read() as usize;
+        let queued = ring
+            .get(tail)
+            .filter(|&&task| task != 0)
+            .map(|&task| task_phase(base, task));
+        if let Some(which) = task_order::LONG
+            .iter()
+            .position(|&rva| Some(rva) == queued)
+        {
+            // (Before the unlock: a thread may take it right after.)
+            TASK_QUEUED[which].store(tasks_clock_us() << 1 | u64::from(on), Ordering::Relaxed);
+            if on
+                && let Some(moved) = task_order::advance(ring, tail, count, |task| {
+                    task_order::kind(task_phase(base, task))
+                })
+            {
+                let sums = &TASKS[1][which];
+                sums.ahead.fetch_add(moved.ahead as u64, Ordering::Relaxed);
+                if moved.behind != 0 {
+                    let phase = task_phase(base, moved.behind);
+                    sums.behind.store(phase as u64, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+    // SAFETY: the function the call named, with its argument.
+    let unlock = unsafe {
+        std::mem::transmute::<usize, extern "win64" fn(usize)>(base + task_order::UNLOCK)
+    };
+    unlock(lock);
+}
+
+/// # Safety
+/// As [`install`].
+unsafe fn long_tasks_first(base: usize, size: usize) -> Outcome {
+    // SAFETY: the caller's promise.
+    let ours = unsafe {
+        holds(base, size, task_order::QUEUE_AT, &task_order::QUEUE)
+            && holds(base, size, task_order::TAKE_AT, &task_order::TAKE)
+            && holds(base, size, task_order::RUN_AT, &task_order::RUN)
+            && holds(base, size, task_order::RUN_TASK_AT, &task_order::RUN_TASK)
+    };
+    if !ours || task_order::COUNT + 4 > size || TASKS_BASE.set(base).is_err() {
+        return Outcome::Differs;
+    }
+    let old = recording_blocks::call_bytes(task_order::RUN_TASK_CALL, task_order::RUN_TASK_FUNCTION);
+    // SAFETY: the compared call is whole instructions; the hook has the
+    // callee's signature and the title uses no result; nothing runs the
+    // title yet. Alone it only times.
+    if let Err(e) = unsafe {
+        sentinel_loader::call_site(
+            base + task_order::RUN_TASK_CALL,
+            &old,
+            task_run as *const () as usize,
+        )
+    } {
+        return Outcome::Failed(format!("the call that runs a task could not be replaced: {e}"));
+    }
+    let old = recording_blocks::call_bytes(task_order::UNLOCK_CALL, task_order::UNLOCK);
+    // SAFETY: the compared call is whole instructions; the hook has the
+    // callee's signature, and the title's code after the call reads no
+    // volatile register before it sets it; nothing runs the title yet.
+    match unsafe {
+        sentinel_loader::call_site(
+            base + task_order::UNLOCK_CALL,
+            &old,
+            task_queued as *const () as usize,
+        )
+    } {
+        Ok(()) => Outcome::Placed,
+        Err(e) => Outcome::Failed(format!("the unlock call could not be replaced: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The part of `work`'s time this thread ran.
+    fn on_cpu(work: impl FnOnce()) -> f64 {
+        let before = thread_cycles();
+        work();
+        let after = thread_cycles();
+        (after.0 - before.0) as f64 / (after.1 - before.1) as f64
+    }
+
+    #[test]
+    fn a_wait_is_told_from_work() {
+        let slept = on_cpu(|| std::thread::sleep(std::time::Duration::from_millis(30)));
+        assert!(slept < 0.2, "{slept}");
+        // (The best of a few: another process may take the processor.)
+        let worked = (0..20)
+            .map(|_| {
+                on_cpu(|| {
+                    let start = std::time::Instant::now();
+                    while start.elapsed().as_millis() < 5 {
+                        std::hint::spin_loop();
+                    }
+                })
+            })
+            .fold(0.0, f64::max);
+        assert!((0.8..1.1).contains(&worked), "{worked}");
+    }
+
+    #[test]
+    fn a_report_gives_means_and_starts_anew() {
+        let task = LongTask::NEW;
+        for (sum, by) in [
+            (&task.runs, 4),
+            (&task.ahead, 60),
+            (&task.behind, 0xC4_CE50),
+            (&task.waited_us, 10_000),
+            (&task.ran_us, 48_000),
+            (&task.ran_cycles, 90),
+            (&task.clock_cycles, 100),
+        ] {
+            sum.store(by, Ordering::Relaxed);
+        }
+        assert_eq!(
+            task.take(),
+            "runs=4 ahead=15.0 behind=+0xc4ce50 waited_ms=2.50 ran_ms=12.00 on_cpu=90.0%"
+        );
+        assert_eq!(
+            task.take(),
+            "runs=0 ahead=0.0 behind=+0x0 waited_ms=0.00 ran_ms=0.00 on_cpu=0.0%"
+        );
     }
 }

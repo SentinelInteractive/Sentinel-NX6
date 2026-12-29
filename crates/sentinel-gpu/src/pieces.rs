@@ -934,6 +934,11 @@ fn release_room(len: u64) {
     }
 }
 
+/// Whether copies of pieces wait for a submission.
+pub(crate) fn copies_waiting() -> bool {
+    HAS_COPIES.load(Ordering::Acquire)
+}
+
 /// The copies waiting for the submission about to start (`Host::pieces_send`,
 /// ahead of its lists).
 pub(crate) fn take() -> Vec<crate::host::CopyUp> {

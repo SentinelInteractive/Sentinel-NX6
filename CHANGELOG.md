@@ -9,6 +9,45 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `sentinel-` prefix, the binary is `sentinel.exe`, environment variables are `SENTINEL_*`, and
   the runtime folder is `Sentinel\`. Upstream credits and the GPL license are unchanged.
 
+### Added (2026-12-29, performance-test sync)
+
+- Shader translation: 16-bit float sums, products, maxima, minima and conversions use the card's
+  own 16-bit operations on AMD RX 7000 and newer under Windows (`SENTINEL_NATIVE_HALVES=0` keeps
+  the old programs); maxima and minima of zeros follow the console's order on RDNA 2 and newer;
+  branches every lane takes the same way are made on the first lane's condition; shared buffer
+  offsets stay in scalar registers with needless zero tests dropped; halves round with one f32
+  addition and constant byte permutes become shifts. The translation epoch was raised, so kept
+  translations are made again once. Offline driver-compile counts are in the commit notes; these
+  are not in-game benchmarks.
+- Shader translation: a new clean-up pass drops the first-lane descriptor-index read where the
+  index is built from the draw's constants in code every running lane takes (AMD hosts; RX 6000
+  and Wine excluded). `SENTINEL_SHADER_OPT` selects passes; the default includes it on those hosts.
+- Opt-in switches, all off by default: `SENTINEL_LONG_TASKS_FIRST` (takes the title's two longest
+  recording tasks ahead of shorter queued ones), `SENTINEL_BIND_AHEAD` and
+  `SENTINEL_ENTRIES_AHEAD` (cache prefetch hints), `SENTINEL_COPIES_BESIDE` (copy worker sends
+  while a submission is prepared), `SENTINEL_SUBMIT_LINE` (submissions and presents prepared on a
+  thread of the layer's; its in-game A/B showed no change), `SENTINEL_IDLE_FEED` and
+  `SENTINEL_DRY_COPIES` (copies while the graphics queue is dry; their in-game A/B showed no
+  change, or about 0.3 ms longer frames, so both stay off), `SENTINEL_FAST_LIGHTING` (`shadows`,
+  `shading`; less precise light for less card work) and `SENTINEL_REDUCED_FOG` (fog marched at 1/4
+  of the render size). See `docs/environment-variables.md`.
+- `SENTINEL_IDLE_CAUSES=cpu` samples the busiest threads into `cpu-profile.txt` beside
+  `SENTINEL_FRAME_CSV`, with whether the card had work to run (slows the run; for finding where
+  time goes, not for comparing builds).
+- `SENTINEL_AB` takes the new switches: `idle_feed`, `dry_copies`, `submit_line`,
+  `long_tasks_first`, `fast_shadows`, `fast_shading`, `fast_lighting`, `bind_ahead`,
+  `entries_ahead`, `copies_beside` and `two_queues` (compute host queue on and off in turns).
+- Compute profiling: heavy compute programs listed in card times, and card-time tails broken down
+  by category and size.
+
+### Changed (2026-12-29, performance-test sync)
+
+- Bind and submission hot paths that scanned lists (moved-table retake, closed ranges, stale
+  spans, merged landing ranges, snapshot ranges, ray-tracing program and structure lists) use
+  bit, hash or joined-range lookups with the same results in the same order. Repeated table lists
+  are counted and pipeline names shared with the lists that bind them; the command signature and
+  argument buffer are borrowed at an indirect execution.
+
 ## [2026.12.06-amd-4.3-test1] – 2026-12-06 (pre-release)
 
 Test build for AMD Radeon RX 6000 (RDNA 2), on top of 2026.12.05-amd-4.2. Shader recompile: yes.

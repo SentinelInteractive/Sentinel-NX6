@@ -347,6 +347,8 @@ fn translation_profile() {
     }
     sentinel_shader::emit::set_host_amd(host.amd);
     sentinel_shader::emit::set_host_rdna2(host.rdna2);
+    sentinel_shader::emit::set_host_native_halves(host.amd && !host.rdna2);
+    sentinel_shader::emit::set_host_ordered_zeros(host.amd && !host.rdna2);
     sentinel_shader::emit::set_host_max_wave(host.max_wave);
     let (heap, title) = crate::descriptor::host::portable_view_limits();
     sentinel_shader::emit::set_view_heap_limit(heap);

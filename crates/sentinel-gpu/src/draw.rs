@@ -386,6 +386,11 @@ pub(crate) struct State {
     /// while both are the same they are not noted again
     /// ([`State::targets_used`]). Dropped whenever the targets are set.
     targets_noted: Option<((u64, u64), u32)>,
+    /// Whether draws onto the bound targets may be shaded coarsely
+    /// (`crate::fastlight`), and the rate the host list has: `None` where
+    /// that is not known.
+    coarse_targets: bool,
+    coarse: Option<bool>,
     /// The title's primitive topology (the host's may differ).
     topology: u32,
     /// What the title set that goes straight onto the host list, kept for
@@ -897,6 +902,16 @@ impl State {
 /// an entry, so the byte-slot lists need no wider integer.
 type TableSlot = u16;
 const _: () = assert!(crate::tablefill::INDEX <= TableSlot::MAX as u32);
+
+/// Which slots `slots` names, a bit each. A layout's entries name a table's
+/// slots in 10 bits (`tablefill::entries`).
+fn slot_bits(slots: &[TableSlot]) -> [u64; 16] {
+    let mut bits = [0; 16];
+    for &k in slots {
+        bits[usize::from(k) / 64] |= 1 << (k % 64);
+    }
+    bits
+}
 
 /// A view table's list of host view slots ([`State::table_lists`]): a word
 /// per slot of the table, the slot its entry's record names
@@ -1456,6 +1471,30 @@ const SINGLES_AT_ONCE: u32 = 16;
 /// The most entries a table's list has: a selected entry past it (an index
 /// from a root constant) is not written.
 const LIST_MOST: u32 = 1 << 14;
+
+/// The entries whose views [`views_ahead`] asks for together: with two to
+/// four lines each, about the fetches a core has under way at once.
+const AHEAD: usize = 16;
+
+/// Asks into the caches the staged views of the records given, [`AHEAD`] at
+/// most, each with whether the stage reads it (else its slot alone is
+/// looked at): where each is found for all of them first, then the views
+/// whose slots are not `known` (`crate::descriptor::stage::ahead`). A list
+/// is otherwise built with a wait for memory or two at every entry, one
+/// after the other. Hints: no result depends on it.
+fn views_ahead(records: impl Iterator<Item = ([u64; 4], bool)>, known: impl Fn(u32) -> bool) {
+    use crate::descriptor::stage::{self, Ahead};
+    let mut found = [const { Ahead::Nothing }; AHEAD];
+    for ((record, read), to) in records.zip(&mut found) {
+        let at = stage::ahead(&record);
+        if read {
+            *to = at;
+        }
+    }
+    for at in &found {
+        at.view(&known);
+    }
+}
 
 /// How many of the entries of `table`, a handle that lies in `heap`
 /// ([`crate::descriptor::Heap::index`]), lie in the heap: the first so
@@ -2249,6 +2288,8 @@ impl State {
             targets_key,
             depth_state,
             targets_noted,
+            coarse_targets,
+            coarse,
             topology,
             topology_set,
             target_handles,
@@ -2307,6 +2348,8 @@ impl State {
         *targets_key = 0;
         *depth_state = 0;
         *targets_noted = None;
+        *coarse_targets = false;
+        *coarse = None;
         *topology = 0;
         *topology_set = false;
         target_handles.reuse();
@@ -2440,6 +2483,9 @@ impl State {
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
         self.pipeline = pipeline as usize;
+        if crate::perf_flags::bind_ahead() {
+            crate::pipeline::fetch(pipeline);
+        }
         // A pipeline set puts its own sample mask back on the four pixels of
         // the quad.
         #[cfg(feature = "diagnostics")]
@@ -2705,6 +2751,7 @@ impl State {
         self.targets.clear();
         let mut rtvs = std::mem::take(&mut self.scratch.rtvs);
         rtvs.clear();
+        let mut first_format = 0;
         for record in &self.target_views {
             let Some(texture) = crate::resource::host_resource(record.resource) else {
                 // A typed null view (or a target without a host copy) still
@@ -2724,6 +2771,15 @@ impl State {
             self.targets.push(record.resource as usize);
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
+            if crate::fastlight::shading() && self.targets.len() == 1 {
+                // (A view without a format has its texture's.)
+                first_format = record
+                    .desc()
+                    .map(|d| d.Format.0)
+                    .filter(|&f| f != 0)
+                    // SAFETY: a live host texture.
+                    .unwrap_or_else(|| unsafe { texture.GetDesc() }.Format.0);
+            }
             rtvs.push(host.rtv(rtvs.len() as u32, Some(texture), record.desc().as_ref()));
         }
         self.depth = 0;
@@ -2736,6 +2792,11 @@ impl State {
             crate::capture::note_target(record.resource);
             Some(host.dsv(texture, record.depth_desc().as_ref()))
         });
+        self.coarse_targets = crate::fastlight::coarse_targets(
+            rtvs.len(),
+            first_format as u32,
+            self.depth != 0,
+        );
         self.targets_key = self
             .targets
             .iter()
@@ -2848,6 +2909,7 @@ impl State {
         self.host_heaps = [0; 2];
         self.input_vertex = None;
         self.input_index = None;
+        self.coarse = None;
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -3259,6 +3321,21 @@ impl State {
         } else {
             crate::cardzones::mark(list, self.targets_key | 2, || self.targets_name());
         }
+        if !compute && crate::fastlight::shading() {
+            let coarse = self.coarse_targets
+                && !p.full_rate
+                && p.samples == 1
+                && crate::fastlight::shading_now();
+            if coarse {
+                p.coarse_seen.call_once(|| {
+                    tracing::info!(name = %p.name, "fast lighting: shaded two by two");
+                });
+            }
+            if self.coarse != Some(coarse) {
+                crate::fastlight::set_rate(&list.list7, coarse);
+                self.coarse = Some(coarse);
+            }
+        }
         let l = &list.list;
         CAST_USE.with_borrow_mut(CastUse::clear);
         #[cfg(feature = "diagnostics")]
@@ -3303,9 +3380,8 @@ impl State {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
             self.host_pipeline = p.pso.as_raw() as usize;
-            list.used_pipeline(&p.name);
             // The title may release the pipeline before it submits the list.
-            list.keep(&p.pso);
+            list.keep_pipeline(&p.pso, &p.name);
             list.keep(&p.root);
         }
         for stage in &p.stages {
@@ -5772,11 +5848,8 @@ impl State {
                 let kinds: Vec<Option<ResourceType>> = twins
                     .iter()
                     .map(|(k, ..)| {
-                        built
-                            .entries
-                            .iter()
-                            .find(|&&e| e & crate::tablefill::INDEX == *k)
-                            .map(|&e| entry_kind(e))
+                        let i = usize::from(*built.at.get(*k as usize)?).checked_sub(1)?;
+                        built.entries.get(i).map(|&e| entry_kind(e))
                     })
                     .collect();
                 if !twins.is_empty() {
@@ -5978,6 +6051,14 @@ impl State {
                 Described::Transient(layout) => layout,
                 _ => 0,
             };
+            let probe = layout != 0 && crate::cardzones::times();
+            let mut fresh = match () {
+                () if !probe => crate::tablerepeat::Fresh::Carried,
+                () if !built.prior => crate::tablerepeat::Fresh::NoneBefore,
+                () if built.layout != layout => crate::tablerepeat::Fresh::Layout,
+                () if built.counts.moved != now.moved => crate::tablerepeat::Fresh::Moved,
+                () => crate::tablerepeat::Fresh::Other,
+            };
             let from_before = std::mem::take(&mut built.prior)
                 && layout != 0
                 && built.layout == layout
@@ -6022,7 +6103,25 @@ impl State {
             if from_before {
                 built.found.resize(built.words.len().div_ceil(64), 0);
             }
+            let ahead = staged_here && crate::perf_flags::entries_ahead();
             for i in 0..built.entries.len() {
+                if ahead && i.is_multiple_of(AHEAD) {
+                    // (Not those the loop below may carry: it looks at no
+                    // view for them.)
+                    let (records, part) = (&built.records, &built.entries[i..]);
+                    let next = part.iter().take(AHEAD).enumerate().filter_map(|(j, e)| {
+                        let k = e & tablefill::INDEX;
+                        title(k)?;
+                        // SAFETY: as below.
+                        let record = unsafe { (handle(k) as *const [u64; 4]).read_unaligned() };
+                        (!from_before || records[i + j] != Some(record))
+                            .then(|| (record, reads.has(k)))
+                    });
+                    let named = &self.seen.named;
+                    views_ahead(next, |slot| {
+                        crate::descriptor::stage::numbered(slot).is_some_and(|n| named.test(n))
+                    });
+                }
                 let e = built.entries[i];
                 let k = e & tablefill::INDEX;
                 let slot = k as TableSlot;
@@ -6111,6 +6210,22 @@ impl State {
                 built.records[i] = record;
                 built.entries[i] = walked(e, &entry);
             }
+            if probe {
+                if from_before {
+                    fresh = crate::tablerepeat::Fresh::Carried;
+                }
+                let anew = built.entries.iter().zip(&built.records).filter(|(e, _)| {
+                    let k = (*e & tablefill::INDEX) as usize;
+                    !from_before || built.found[k / 64] & 1 << (k % 64) != 0
+                });
+                crate::tablerepeat::built(
+                    [self.part, list.id(), self.live.serial(), heap_key as u64, now.moved],
+                    fresh,
+                    layout,
+                    &built.records,
+                    anew.map(|(e, r)| (e >> tablefill::CLASS_SHIFT & 3, *r, Own::of(*e) as usize)),
+                );
+            }
             built.owe();
             if changed {
                 (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words)?;
@@ -6139,15 +6254,18 @@ impl State {
             // whose work this build did.)
         }
         if built.counts.moved != now.moved {
+            let _prof = crate::compute_prof::span(crate::compute_prof::STAND_RETAKE);
+            crate::compute_prof::amount(crate::compute_prof::STAND_RETAKE, built.entries.len() as u64);
             // Taken again by the function that built it: a word that changed
             // (a staged view's slot moved) is written with the rest anew, as
             // the draws recorded before read the list where it lies.
             tablefill::add(N::Retaken, 1);
             let mut changed = false;
+            let by_place = slot_bits(&built.bytes);
             for e in &mut built.entries {
                 let k = *e & tablefill::INDEX;
                 // (Bytes named by their place lie there for the run.)
-                if built.bytes.contains(&(k as TableSlot)) {
+                if by_place[k as usize / 64] & 1 << (k % 64) != 0 {
                     continue;
                 }
                 let word = &mut built.words[k as usize];
@@ -6176,6 +6294,7 @@ impl State {
             }
             built.owe();
             if changed {
+                let _prof = crate::compute_prof::span(crate::compute_prof::STAND_RETAKE_PUT);
                 let Some(place) = self.put(list, heap_key, host, &built.words) else {
                     built.made = false;
                     return None;
@@ -6235,9 +6354,25 @@ impl State {
                 built.owing[k as usize / 64] &= !(1 << (k % 64));
             }
         };
+        let ahead = staged_here && crate::perf_flags::entries_ahead();
         for at in 0..built.owing.len().min(reads.bits.len()) {
             let mut both =
                 built.owing[at] & reads.bits[at] & !built.found.get(at).copied().unwrap_or(0);
+            // (More than one: a lone entry's view is asked for no sooner
+            // than it is read.)
+            if ahead && both & both.wrapping_sub(1) != 0 {
+                let mut left = both;
+                let next = std::iter::from_fn(|| {
+                    let k = (left != 0).then(|| at as u32 * 64 + left.trailing_zeros())?;
+                    left &= left - 1;
+                    Some(k)
+                });
+                let records = next.take(AHEAD).filter(|&k| title(k).is_some()).map(|k| {
+                    // SAFETY: an entry of the table in the view heap, 32 bytes.
+                    (unsafe { (handle(k) as *const [u64; 4]).read_unaligned() }, true)
+                });
+                views_ahead(records, |_| false);
+            }
             while both != 0 {
                 work(self, built, at as u32 * 64 + both.trailing_zeros());
                 both &= both - 1;
@@ -7374,6 +7509,9 @@ impl State {
         let parts = based
             .filter(|_| exempt.is_none())
             .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
+        // (The buffer of the clamped record, held here; the title's own is
+        // borrowed from its copy.)
+        let split;
         let (bounded, at) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
             if let Some((s, at)) = &counter {
@@ -7393,9 +7531,10 @@ impl State {
             // records into a place of a scratch buffer.
             let unclamped = parts.is_none();
             let bounded = if parts.is_some() {
-                crate::indirect::bound_split(list, (&args.buffer, offset))
+                split = crate::indirect::bound_split(list, (&args.buffer, offset));
+                split.as_ref().map(|(buffer, at)| (buffer, *at))
             } else {
-                Some((args.buffer.clone(), offset))
+                Some((&args.buffer, offset))
             };
             let Some((bounded, at)) = bounded else {
                 why("not bounded (no clamp, or arguments not 4-byte aligned)");
@@ -7411,7 +7550,7 @@ impl State {
                     .stages
                     .first()
                     .and_then(|s| u32::from_str_radix(s.shader.hash.get(..8)?, 16).ok());
-                crate::indirect::record_check(list, (&bounded, at), tag.unwrap_or(u32::MAX))
+                crate::indirect::record_check(list, (bounded, at), tag.unwrap_or(u32::MAX))
             };
             #[cfg(not(feature = "diagnostics"))]
             let checked = false;
@@ -7490,15 +7629,15 @@ impl State {
                     );
                     let at = at + u64::from(part) * crate::indirect::PART_BYTES;
                     list.list
-                        .ExecuteIndirect(signature, 1, &bounded, at, None, 0);
+                        .ExecuteIndirect(*signature, 1, bounded, at, None, 0);
                 }
                 list.list.SetComputeRoot32BitConstant(*param, 0, *dword);
                 self.sent.forget(true, *param);
             } else {
                 list.list.ExecuteIndirect(
-                    &signature,
+                    signature,
                     max,
-                    &bounded,
+                    bounded,
                     at,
                     counter.as_ref().map(|(s, _)| &s.buffer),
                     counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
@@ -7641,9 +7780,10 @@ fn group_base(p: &crate::pipeline::host::HostPipeline) -> Option<(u32, u32)> {
 
 /// The host command signature for one argument of `kind` with records
 /// `stride` bytes apart (no root arguments, so no root signature), made
-/// once.
-fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
-    type Made = Vec<((u32, u32), ID3D12CommandSignature)>;
+/// once and kept for the process (there are a handful): an execution borrows
+/// it, as a reference taken for each is a count all recording threads write.
+fn host_signature(kind: u32, stride: u32) -> Option<&'static ID3D12CommandSignature> {
+    type Made = Vec<((u32, u32), &'static ID3D12CommandSignature)>;
     // Each thread keeps the ones it asked for: the lock is taken at a
     // thread's first ask of a kind only.
     thread_local! {
@@ -7652,23 +7792,23 @@ fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
     let mine = MINE.with_borrow(|m| {
         m.iter()
             .find(|(k, _)| *k == (kind, stride))
-            .map(|(_, s)| s.clone())
+            .map(|(_, s)| *s)
     });
     if mine.is_some() {
         return mine;
     }
     let signature = host_signature_made(kind, stride)?;
-    MINE.with_borrow_mut(|m| m.push(((kind, stride), signature.clone())));
+    MINE.with_borrow_mut(|m| m.push(((kind, stride), signature)));
     Some(signature)
 }
 
 /// [`host_signature`], from the signatures every thread shares.
-fn host_signature_made(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
-    static MADE: std::sync::Mutex<Vec<((u32, u32), ID3D12CommandSignature)>> =
+fn host_signature_made(kind: u32, stride: u32) -> Option<&'static ID3D12CommandSignature> {
+    static MADE: std::sync::Mutex<Vec<((u32, u32), &'static ID3D12CommandSignature)>> =
         std::sync::Mutex::new(Vec::new());
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, s)) = made.iter().find(|(k, _)| *k == (kind, stride)) {
-        return Some(s.clone());
+        return Some(*s);
     }
     let argument = D3D12_INDIRECT_ARGUMENT_DESC {
         Type: D3D12_INDIRECT_ARGUMENT_TYPE(kind as i32),
@@ -7696,7 +7836,8 @@ fn host_signature_made(kind: u32, stride: u32) -> Option<ID3D12CommandSignature>
     let signature = signature?;
     #[cfg(feature = "diagnostics")]
     crate::passes::signature(&signature, kind);
-    made.push(((kind, stride), signature.clone()));
+    let signature: &'static ID3D12CommandSignature = Box::leak(Box::new(signature));
+    made.push(((kind, stride), signature));
     Some(signature)
 }
 

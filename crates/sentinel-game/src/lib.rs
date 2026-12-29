@@ -2,6 +2,7 @@
 //! identities, and the hooks we place in its code (located by per-build
 //! offsets or byte-pattern signatures).
 
+pub mod fast_lighting;
 pub mod fence_poll;
 pub mod hooks;
 pub mod mips;
@@ -11,6 +12,7 @@ pub mod settings;
 pub mod sgd5;
 pub mod spin_fixes;
 pub mod subrender;
+pub mod task_order;
 
 /// A specific build of the title executable we know how to run.
 #[derive(Debug, Clone, Copy)]

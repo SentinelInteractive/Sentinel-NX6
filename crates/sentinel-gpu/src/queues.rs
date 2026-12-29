@@ -64,6 +64,8 @@
 //! Settles and the title's fence waits order the queues on the CPU: what
 //! they wait for has run.
 
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_DIRECT,
 };
@@ -86,10 +88,71 @@ pub(crate) const COMPUTE_TYPE: D3D12_COMMAND_LIST_TYPE = D3D12_COMMAND_LIST_TYPE
 /// The title's queue kind (`D3D12_COMMAND_LIST_TYPE`: 2 compute) as the
 /// host queue its submissions run on.
 pub(crate) fn for_kind(kind: u32) -> usize {
-    if kind == 2 && !one() {
-        COMPUTE
-    } else {
-        GRAPHICS
+    if kind != 2 {
+        return GRAPHICS;
+    }
+    let queue = match crate::ab::turned(crate::ab::Switch::TwoQueues) {
+        Some(true) => COMPUTE,
+        Some(false) => GRAPHICS,
+        None => return if one() { GRAPHICS } else { COMPUTE },
+    };
+    TURNS.chosen(queue);
+    queue
+}
+
+/// Where the title's compute queues' submissions go while `two_queues` is
+/// turned (`crate::ab`). Submissions of one title queue run in order; two of
+/// them on different host queues are ordered by nothing else, so the first
+/// after a turn goes behind all sent to the queue they left.
+struct Turns {
+    last: AtomicUsize,
+    moved: [AtomicBool; 2],
+}
+
+static TURNS: Turns = Turns::new();
+
+impl Turns {
+    const fn new() -> Self {
+        Self {
+            last: AtomicUsize::new(COMPUTE),
+            moved: [const { AtomicBool::new(false) }; 2],
+        }
+    }
+
+    fn chosen(&self, queue: usize) {
+        if self.last.swap(queue, Ordering::AcqRel) != queue {
+            self.moved[queue].store(true, Ordering::Release);
+        }
+    }
+
+    fn take(&self, queue: usize) -> bool {
+        self.moved[queue].load(Ordering::Acquire) && self.moved[queue].swap(false, Ordering::AcqRel)
+    }
+}
+
+/// Whether the submission about to go to host queue `queue` must go behind
+/// everything sent to the other one, because the title's compute submissions
+/// moved here since the last asked.
+pub(crate) fn moved_here(queue: usize) -> bool {
+    TURNS.take(queue)
+}
+
+#[cfg(test)]
+mod turn_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_first_submission_after_a_move_goes_behind_the_queue_left() {
+        let turns = Turns::new();
+        turns.chosen(COMPUTE);
+        assert!(!turns.take(COMPUTE) && !turns.take(GRAPHICS));
+        turns.chosen(GRAPHICS);
+        turns.chosen(GRAPHICS);
+        assert!(!turns.take(COMPUTE));
+        assert!(turns.take(GRAPHICS));
+        assert!(!turns.take(GRAPHICS));
+        turns.chosen(COMPUTE);
+        assert!(turns.take(COMPUTE) && !turns.take(COMPUTE));
     }
 }
 

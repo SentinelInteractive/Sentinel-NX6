@@ -125,7 +125,8 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use lower::{
     bvh_fences_enabled, defer_pixel_discards, heap_first_lane, heap_nonuniform_programs,
-    host_max_wave, host_uses_wave32, set_host_amd, set_host_max_wave, set_host_rdna2,
+    host_max_wave, host_uses_wave32, native_halves, ordered_zeros, set_host_amd, set_host_max_wave,
+    set_host_native_halves, set_host_ordered_zeros, set_host_rdna2,
 };
 pub use rect::rect_list_gs;
 pub use sampler::StaticSampler;
@@ -194,7 +195,14 @@ pub fn loop_report() -> bool {
 ///   32 a first-lane read of two host waves without the round that asks
 ///   which half has a lane (where every lane has one).
 ///   64 one read for one place of a buffer the program cannot change,
-///   over the blocks above it.
+///   over the blocks above it, 128 legacy products by a constant and maxima
+///   with zero without the tests for a zero's sign, 256 branches every lane
+///   takes the same way made on the first lane's condition (in a compute
+///   program of many), 512 maxima and minima as the host's bare ones and
+///   legacy products with one test for a zero (on hosts of
+///   [`ordered_zeros`]), 1024 no first-lane read of a value that is made of
+///   the draw's constants where every lane is (in pixel programs, on the
+///   same hosts; most are of descriptor indices, [`heap_first_lane`]).
 ///
 /// Part of the translation: the shader cache keys on it (`sentinel-gpu`'s
 /// does).

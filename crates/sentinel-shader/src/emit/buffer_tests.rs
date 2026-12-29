@@ -13,6 +13,173 @@
 //! On Windows, synthetic console programs are translated and run on the
 //! host GPU and on WARP, their results compared bit for bit.
 
+/// `v_perm_b32` as the console makes it, byte by byte.
+fn permuted(a: u32, b: u32, sel: u32) -> u32 {
+    let both = u64::from(a) << 32 | u64::from(b);
+    (0..4).fold(0, |r, i| {
+        let byte = match sel >> (8 * i) & 0xFF {
+            n @ 0..=7 => (both >> (8 * n)) as u32 & 0xFF,
+            n @ 8..=11 => 0xFF * ((both >> (16 * (n - 8) + 15)) as u32 & 1),
+            12 => 0,
+            _ => 0xFF,
+        };
+        r | byte << (8 * i)
+    })
+}
+
+/// Every constant selector (its bytes 0-12 and one of those above) by its plan
+/// (`lower.rs` `perm_plan`): the same dword as byte by byte.
+#[test]
+fn a_constant_byte_permute_is_the_same_by_whole_shifts() {
+    let sources = [(0x1234_5678, 0x9ABC_DEF0), (0x8000_7FFF, 0x7F01_80FE)];
+    for n in 0..14u32.pow(4) {
+        let sel = (0..4).fold(0, |s, i| s | (n / 14u32.pow(i) % 14) << (8 * i));
+        let plan = super::lower::perm_plan(sel);
+        for (a, b) in sources {
+            let mut r = plan.ones;
+            for &(high, by, mask) in &plan.moves {
+                let x = if high { a } else { b };
+                r |= mask
+                    & if by >= 0 {
+                        x >> (8 * by)
+                    } else {
+                        x << (-8 * by)
+                    };
+            }
+            for &(high, bit, mask) in &plan.signs {
+                r |= mask & 0u32.wrapping_sub(if high { a } else { b } >> bit & 1);
+            }
+            assert_eq!(r, permuted(a, b, sel), "{sel:#010x}");
+        }
+    }
+}
+
+/// The bits of an f32 as a half's, as `lower.rs` `f16_nearest` emits it.
+fn model_half(x: u32) -> u32 {
+    let a = x & 0x7FFF_FFFF;
+    let near = a.min(0x4780_0000);
+    let e = (near & 0x7F80_0000).max(0x3880_0000);
+    let power = e + (13 << 23);
+    let sum = (f32::from_bits(near) + f32::from_bits(power)).to_bits();
+    let r = (sum - power) + ((e - 0x3880_0000) >> 13);
+    let r = if a > 0x7F80_0000 {
+        a >> 13 & 0x3FF | 0x7E00
+    } else {
+        r
+    };
+    r | x >> 16 & 0x8000
+}
+
+/// The bits of the f32 of magnitude `a` as a half's, cut toward zero: a host conversion
+/// `lower.rs` `f16_cut` takes.
+fn model_cut(a: u32) -> u32 {
+    match a {
+        0x7F80_0001.. => a >> 13 & 0x3FF | 0x7E00,
+        0x7F80_0000 => 0x7C00,
+        0x4780_0000.. => 0x7BFF,
+        0x3880_0000.. => (a - 0x3800_0000) >> 13,
+        0x3380_0000.. => (a & 0x7F_FFFF | 0x80_0000) >> (126 - (a >> 23)),
+        _ => 0,
+    }
+}
+
+/// The bits of an f32 as a half's, as `lower.rs` `f16_nearest_cut` emits it.
+fn model_half_by_cut(x: u32) -> u32 {
+    let a = f32::from_bits(x).abs();
+    let e = f32::from_bits((x & 0x7F80_0000).max(0x3880_0000));
+    let sum = e.mul_add(8192.0, a);
+    let near = e.mul_add(-8192.0, sum);
+    let over = a * f32::from_bits((127 + 113) << 23);
+    let r = if a < 65520.0 { near } else { over };
+    model_cut(r.to_bits() & 0x7FFF_FFFF) | x >> 16 & 0x8000
+}
+
+/// The f32 bits around every place where the nearest half changes: for each finite half
+/// from +0 on, with the half that is nearest (to even at a tie) by the values themselves.
+/// Between two such places the nearest half stays, and `model_half` never falls as its
+/// input rises (an addition and a clamp), so these stand for every f32.
+fn half_edges() -> Vec<(u32, u32)> {
+    let value = |h: u32| match h >> 10 {
+        0 => f64::from(h) * 2f64.powi(-24),
+        e => f64::from(h & 0x3FF | 0x400) * 2f64.powi(e as i32 - 25),
+    };
+    let mut out = Vec::new();
+    for h in 0..0x7C00u32 {
+        // (Past the last finite half: as if the next power of two were one.)
+        let middle = ((value(h) + value(h + 1)) / 2.0) as f32;
+        let (at, even) = (middle.to_bits(), h + (h & 1));
+        out.extend([
+            ((value(h) as f32).to_bits(), h),
+            (at - 1, h),
+            (at, even),
+            (at + 1, h + 1),
+        ]);
+    }
+    out.extend([(1, 0), (0x7F_FFFF, 0), (0x80_0000, 0)]);
+    out.extend([
+        (0x4780_0000, 0x7C00),
+        (0x7F7F_FFFF, 0x7C00),
+        (0x7F80_0000, 0x7C00),
+    ]);
+    out.extend([
+        (0x7F80_0001, 0x7E00),
+        (0x7FC0_2000, 0x7E01),
+        (0x7FFF_FFFF, 0x7FFF),
+    ]);
+    out
+}
+
+#[test]
+fn halves_are_the_nearest_of_every_float() {
+    for (x, want) in half_edges() {
+        assert_eq!(model_half(x), want, "{x:#010x}");
+        assert_eq!(model_half(x | 1 << 31), want | 0x8000, "-{x:#010x}");
+        assert_eq!(model_half_by_cut(x), want, "{x:#010x}");
+        assert_eq!(model_half_by_cut(x | 1 << 31), want | 0x8000, "-{x:#010x}");
+    }
+}
+
+/// Both ways to the nearest half agree on every float.
+#[test]
+#[ignore = "every one of the 2^32 floats: a minute of an optimized build"]
+fn both_ways_to_the_nearest_half_agree_on_every_float() {
+    std::thread::scope(|s| {
+        for top in 0..16u32 {
+            s.spawn(move || {
+                for low in 0..1u32 << 28 {
+                    let x = top << 28 | low;
+                    assert_eq!(model_half_by_cut(x), model_half(x), "{x:#010x}");
+                }
+            });
+        }
+    });
+}
+
+/// A finite half's value in units of 2^-48, the least product of two halves.
+fn half_units(h: u32) -> i128 {
+    let (e, m) = (h >> 10 & 0x1F, i128::from(h & 0x3FF));
+    let a = if e == 0 {
+        m << 24
+    } else {
+        (m | 0x400) << (e + 23)
+    };
+    if h & 0x8000 != 0 { -a } else { a }
+}
+
+/// The half nearest to `v` units of 2^-48, to even at a tie; `zero` is the sign of a zero.
+fn nearest_half(v: i128, zero: u32) -> u32 {
+    if v == 0 {
+        return zero;
+    }
+    let sign = if v < 0 { 0x8000 } else { 0 };
+    let a = v.unsigned_abs();
+    // The place of the half's last bit: 2^-24 (24 units) for denormals.
+    let shift = (128 - a.leading_zeros()).saturating_sub(11).max(24);
+    let (q, rest, tie) = (a >> shift, a & ((1 << shift) - 1), 1u128 << (shift - 1));
+    let q = q + u128::from(rest > tie || rest == tie && q & 1 == 1);
+    sign | (((shift - 24) << 10) + q as u32).min(0x7C00)
+}
+
 /// `(Q, r)`: `Q = floor(a * 2^32 / d)` as the translation computes it in
 /// 32 bits, `d = 2^w - 1`, and the remainder of `a * (2^32 mod d)` by `d`.
 fn quotient(a: u32, w: u32) -> (u32, u32) {
@@ -427,7 +594,11 @@ mod gpu {
     /// crashed the test process in cool_fox's runs).
     static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    /// `SENTINEL_TEST_WARP=1`: on the software adapter alone, no card.
     fn device(warp: bool) -> Result<Host, String> {
+        if !warp && std::env::var("SENTINEL_TEST_WARP").is_ok_and(|v| v == "1") {
+            return Err("SENTINEL_TEST_WARP=1".to_owned());
+        }
         let err = |e: windows::core::Error| e.message().to_string();
         // SAFETY: plain D3D12/DXGI calls with valid out pointers.
         unsafe {
@@ -878,6 +1049,500 @@ mod gpu {
                     "{backend}: {bits}-bit {sign} normalized {a:#x} loads as {got:#010x}, want {want:#010x}"
                 );
             });
+        }
+    }
+
+    /// A 16-bit result is the half nearest the f32 one, to even at a tie, on the host's own
+    /// addition: `v_cvt_f16_f32` of the floats around the halves' edges (a prime stride of
+    /// them, and every one at the ends of the denormal, normal and finite halves).
+    #[test]
+    fn sixteen_bit_results_round_to_the_nearest_half() {
+        let all = super::half_edges();
+        let ends = [0, 0x3FF * 4, 0x7BFF * 4];
+        let cases: Vec<(u32, u32)> = all
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| i % 61 == 0 || ends.iter().any(|&e| i.abs_diff(e) < 24))
+            .flat_map(|(_, &(x, want))| [(x, want), (x | 1 << 31, want | 0x8000)])
+            .collect();
+        let inputs: Vec<[u32; 4]> = cases.iter().map(|&(x, _)| [x, 0, 0, 0]).collect();
+        let want: std::collections::HashMap<u32, u32> = cases.into_iter().collect();
+        for native in [false, true] {
+            // v_cvt_f16_f32 v0, v1.
+            let shader = with_native_halves(native, || build_valu_cs(&[vop1(0x0A, 0, vgpr(1))]));
+            run_cases(&shader, &inputs, |backend, [x, ..], got| {
+                let want = want[&x];
+                let nan = backend == "warp" && native && want & 0x7FFF > 0x7C00;
+                assert_eq!(
+                    if nan {
+                        any_nan(got & 0xFFFF)
+                    } else {
+                        got & 0xFFFF
+                    },
+                    if nan { any_nan(want) } else { want },
+                    "{backend}, native {native}: {x:#010x} narrows to {got:#x}"
+                );
+            });
+        }
+    }
+
+    /// The half `h`, a NaN without its payload (WARP's own conversion makes another).
+    fn any_nan(h: u32) -> u32 {
+        if h & 0x7FFF > 0x7C00 { 0x7E00 } else { h }
+    }
+
+    /// `f` with 16-bit arithmetic as the host's own, or not.
+    fn with_native_halves<T>(on: bool, f: impl FnOnce() -> T) -> T {
+        let was = lower::TEST_NATIVE_HALVES.replace(Some(on));
+        let r = f();
+        lower::TEST_NATIVE_HALVES.set(was);
+        r
+    }
+
+    /// `f` with [`lower::ordered_zeros`] as given.
+    fn with_ordered_zeros<T>(on: bool, f: impl FnOnce() -> T) -> T {
+        let was = lower::TEST_ORDERED_ZEROS.replace(Some(on));
+        let r = f();
+        lower::TEST_ORDERED_ZEROS.set(was);
+        r
+    }
+
+    /// VOP3 `op vdst, v1, v2, v3` (the opcode's ten bits) with its `opsel` and `neg`.
+    const fn vop3(op: u32, vdst: u8, opsel: u32, neg: u32) -> [u32; 2] {
+        [
+            0x35 << 26 | op << 16 | opsel << 11 | vdst as u32,
+            neg << 29 | 259 << 18 | 258 << 9 | 257,
+        ]
+    }
+
+    /// VOP3P `op v0, v1, v2, v3`: the low result of the low halves, the high of the high.
+    const fn vop3p(op: u32) -> [u32; 2] {
+        [
+            0x33 << 26 | op << 16 | 1 << 14,
+            3 << 27 | 259 << 18 | 258 << 9 | 257,
+        ]
+    }
+
+    /// Two floats cut to halves toward zero in one dword, by the bits and by the host's
+    /// conversion: `v_cvt_pkrtz_f16_f32`, also of a sum, which rounds as an f32 first.
+    #[test]
+    fn floats_cut_to_halves_keep_their_bits_either_way() {
+        let floats = floats_of_every_class();
+        let edges = super::half_edges();
+        let all: Vec<u32> = floats
+            .iter()
+            .copied()
+            .chain(edges.iter().step_by(97).map(|e| e.0))
+            .collect();
+        let inputs: Vec<[u32; 4]> = all
+            .iter()
+            .zip(all.iter().rev())
+            .map(|(&a, &b)| [a, b, 0, 0])
+            .collect();
+        // v_cvt_pkrtz_f16_f32 v0, v1, v2.
+        let pack = 0x2F << 25 | 2 << 9 | 257;
+        // Sums whose exact value lies just under a half that the f32 sum rounds to.
+        let sums: Vec<[u32; 4]> = (0..64u32)
+            .map(|k| [0x3F80_0000 + (k << 13), 0xB280_0000 + k, 0, 0])
+            .collect();
+        // v_add_f32 v1, v1, v2 before it.
+        let add = 0x03 << 25 | 1 << 17 | 2 << 9 | 257;
+        for native in [false, true] {
+            let shader = with_native_halves(native, || build_valu_cs(&[pack]));
+            run_cases(&shader, &inputs, |backend, [a, b, ..], got| {
+                let cut = |x: u32| super::model_cut(x & 0x7FFF_FFFF) | x >> 16 & 0x8000;
+                let want = cut(a) | cut(b) << 16;
+                let plain = |x: u32| match backend == "warp" && native {
+                    true => any_nan(x & 0xFFFF) | any_nan(x >> 16) << 16,
+                    false => x,
+                };
+                assert_eq!(
+                    plain(got),
+                    plain(want),
+                    "{backend}, native {native}: {a:#010x} {b:#010x} cut to {got:#010x}"
+                );
+            });
+            let shader = with_native_halves(native, || build_valu_cs(&[add, pack]));
+            run_cases(&shader, &sums, |backend, [a, b, ..], got| {
+                let sum = (f32::from_bits(a) + f32::from_bits(b)).to_bits();
+                let want = super::model_cut(sum);
+                assert_eq!(
+                    got & 0xFFFF,
+                    want,
+                    "{backend}, native {native}: {a:#010x} + {b:#010x} cut to {got:#010x}"
+                );
+            });
+        }
+    }
+
+    /// 16-bit sums, products, maxima, minima and fused products give the half nearest the
+    /// exact result, single or packed, whether made on f32 or on the host's halves: over
+    /// halves of every class, with the signs of zeros, and a NaN for a NaN.
+    #[test]
+    fn sixteen_bit_arithmetic_rounds_the_exact_result_once_either_way() {
+        const INF: u32 = 0x7C00;
+        let nan = |h: u32| h & 0x7FFF > INF;
+        let inf = |h: u32| h & 0x7FFF == INF;
+        let product =
+            move |a: u32, b: u32| (super::half_units(a) >> 24) * (super::half_units(b) >> 24);
+        // `None`: any NaN.
+        let fma = move |a: u32, b: u32, d: u32| -> Option<u32> {
+            let sign = (a ^ b) & 0x8000;
+            let zero = |x: u32| x & 0x7FFF == 0;
+            if nan(a) || nan(b) || nan(d) || inf(a) && zero(b) || zero(a) && inf(b) {
+                return None;
+            }
+            if inf(a) || inf(b) {
+                return (!inf(d) || d == sign | INF).then_some(sign | INF);
+            }
+            if inf(d) {
+                return Some(d);
+            }
+            let p = product(a, b);
+            let zeros = if p == 0 && zero(d) { sign & d } else { 0 };
+            Some(super::nearest_half(p + super::half_units(d), zeros))
+        };
+        let mul = move |a: u32, b: u32| fma(a, b, (a ^ b) & 0x8000);
+        let add = move |a: u32, b: u32| fma(a, 0x3C00, b);
+        let pick = move |a: u32, b: u32, max: bool| {
+            if nan(a) || nan(b) {
+                return if nan(a) && nan(b) {
+                    None
+                } else {
+                    Some(if nan(a) { b } else { a })
+                };
+            }
+            let order = |h: u32| {
+                let m = i64::from(h & 0x7FFF);
+                if h & 0x8000 != 0 { -m - 1 } else { m }
+            };
+            Some(if (order(a) > order(b)) == max { a } else { b })
+        };
+        let mut halves: Vec<u32> = vec![
+            0, 1, 2, 3, 0x200, 0x3FE, 0x3FF, 0x400, 0x401, 0x7FF, 0x800, 0x1400, 0x1401, 0x37FF,
+            0x3800, 0x3801, 0x3BFF, 0x3C00, 0x3C01, 0x3C02, 0x3FFF, 0x4000, 0x4200, 0x5BFF, 0x5C01,
+            0x7800, 0x7BFE, 0x7BFF, 0x7C00, 0x7E00, 0x7E55,
+        ];
+        let mut seed = 0x2545_F491u32;
+        for _ in 0..24 {
+            seed = seed.wrapping_mul(0x0019_660D).wrapping_add(0x3C6E_F35F);
+            halves.push(seed >> 17);
+        }
+        halves.extend(halves.clone().iter().map(|h| h | 0x8000));
+        let n = halves.len();
+        // Every pair; the third source and the high halves are others of them.
+        let cases: Vec<[u32; 4]> = (0..n * n)
+            .step_by(3)
+            .map(|i| {
+                let h = |k: usize| halves[k % n];
+                let (a, b, d) = (h(i / n), h(i), h(i * 7 + i / n));
+                let (a2, b2, d2) = (h(i * 5 + 11), h(i / 3 + i), h(i * 13 + 5));
+                [a | a2 << 16, b | b2 << 16, d | d2 << 16, 0]
+            })
+            .collect();
+        let vop2 = |op: u32| vec![op << 25 | 2 << 9 | 257];
+        let programs = [
+            ("v_add_f16", vop2(0x32)),
+            ("v_sub_f16", vop2(0x33)),
+            ("v_subrev_f16", vop2(0x34)),
+            ("v_mul_f16", vop2(0x35)),
+            ("v_max_f16", vop2(0x39)),
+            ("v_min_f16", vop2(0x3A)),
+            ("v_fma_f16", vop3(0x34B, 0, 0, 0).to_vec()),
+            ("v_fnma_f16", vop3(0x34B, 0, 0, 0b010).to_vec()),
+            ("v_pk_fma_f16", vop3p(0x0E).to_vec()),
+            ("v_pk_add_f16", vop3p(0x0F).to_vec()),
+            ("v_pk_mul_f16", vop3p(0x10).to_vec()),
+            ("v_pk_min_f16", vop3p(0x11).to_vec()),
+            ("v_pk_max_f16", vop3p(0x12).to_vec()),
+        ];
+        let model = |op: &str, a: u32, b: u32, d: u32| match op {
+            "add" => add(a, b),
+            "sub" => add(a, b ^ 0x8000),
+            "subrev" => add(b, a ^ 0x8000),
+            "mul" => mul(a, b),
+            "max" => pick(a, b, true),
+            "min" => pick(a, b, false),
+            "fma" => fma(a, b, d),
+            // (`neg` on the second source)
+            _ => fma(a, b ^ 0x8000, d),
+        };
+        for (name, body) in programs {
+            let packed = name.starts_with("v_pk_");
+            let op = name.trim_start_matches("v_").trim_start_matches("pk_");
+            let op = op.trim_end_matches("_f16");
+            let fused = matches!(op, "fma" | "fnma");
+            for (native, ordered) in [(false, false), (true, false), (true, true)] {
+                let shader = with_ordered_zeros(ordered, || {
+                    with_native_halves(native, || build_valu_cs(&body))
+                });
+                run_cases(&shader, &cases, |backend, [a, b, d, _], got| {
+                    for shift in [0, 16] {
+                        if shift == 16 && !packed {
+                            continue;
+                        }
+                        let [a, b, d, got] = [a, b, d, got].map(|x| x >> shift & 0xFFFF);
+                        let want = model(op, a, b, d);
+                        // One off: on f32 the fused sum rounds twice; WARP's own halves
+                        // are not all rounded to the nearest.
+                        let near = || {
+                            (if native { backend == "warp" } else { fused })
+                                && want.is_some_and(|w| w.abs_diff(got) == 1)
+                        };
+                        // (WARP's own maximum does not order zeros.)
+                        let zero = || {
+                            ordered
+                                && backend == "warp"
+                                && matches!(op, "max" | "min")
+                                && (a | b | got) & 0x7FFF == 0
+                        };
+                        assert!(
+                            want.map_or(nan(got), |w| w == got) || near() || zero(),
+                            "{backend}, native {native}, ordered {ordered}: {name} of {a:#06x} {b:#06x} {d:#06x} \
+                             gives {got:#06x}, want {want:#06x?}"
+                        );
+                    }
+                });
+            }
+        }
+    }
+
+    /// A raw access at an offset plus a view's shift lands on one byte whether the sum is
+    /// tested for the wrap (`shifted`) or the offset is bounded before it
+    /// (`shifted_access`), with the bound every raw access has after either.
+    #[test]
+    fn a_bounded_offset_plus_a_shift_reaches_the_byte_of_the_tested_sum() {
+        use super::super::shader::RAW_LAST;
+        let ends = [0u32, 1 << 16, RAW_LAST, 1 << 31, u32::MAX - 300];
+        let near = ends
+            .iter()
+            .flat_map(|&e| (0..600).map(move |d| e.wrapping_add(d)));
+        let spread = (0..u32::MAX).step_by(0x000F_FFF1);
+        let offsets: Vec<u32> = near
+            .chain(ends.iter().map(|e| e.wrapping_sub(4)))
+            .chain(spread)
+            .collect();
+        let shifts = [
+            0u32,
+            4,
+            8,
+            12,
+            0x80,
+            0x1000,
+            0x1234_5670,
+            RAW_LAST - 16,
+            RAW_LAST,
+            1 << 31,
+        ];
+        for shift in shifts {
+            for &off in &offsets {
+                let sum = off.wrapping_add(shift);
+                let tested = if sum < shift { off } else { sum };
+                let bounded = off.min(RAW_LAST) + shift;
+                assert_eq!(
+                    tested.min(RAW_LAST),
+                    bounded.min(RAW_LAST),
+                    "{off:#x} + {shift:#x}"
+                );
+            }
+        }
+    }
+
+    /// Floats of every class and both signs, the ends of each class among them, with a
+    /// spread of the ones between.
+    fn floats_of_every_class() -> Vec<u32> {
+        let ends = [
+            0u32,
+            1,
+            0x0000_1234,
+            0x007F_FFFF,
+            0x0080_0000,
+            0x0080_0001,
+            0x00FF_FFFF,
+            0x0100_0000,
+            0x1F80_0000,
+            0x3F7F_FFFF,
+            0x3F80_0000,
+            0x3F80_0001,
+            0x7F00_0000,
+            0x7F7F_FFFF,
+            0x7F80_0000,
+            0x7F80_0001,
+            0x7FBF_FFFF,
+            0x7FC0_0000,
+            0x7FFF_FFFF,
+        ];
+        let spread = (0..0x8000_0000u32).step_by(0x0061_A8B7);
+        let all: Vec<u32> = ends.into_iter().chain(spread).collect();
+        all.iter().map(|x| x | 1 << 31).chain(all.clone()).collect()
+    }
+
+    /// A program made of branches on one first-lane read, more than the clean-up asks for to
+    /// pin them (`bitcode::opt`, `BRANCHES`), takes the ways the console does.
+    #[test]
+    fn a_program_of_first_lane_branches_takes_the_consoles_ways() {
+        const N: u32 = 200;
+        // v_readfirstlane_b32 s20, v1; v_mov_b32 v0, 0.
+        let mut body = vec![vop1(2, 20, vgpr(1)), vop1(1, 0, 128)];
+        for k in 0..N {
+            // s_bitcmp1_b32 s20, k % 32; s_cbranch_scc0 over the two after it.
+            body.push(0xBF0D_0000 | (128 + k % 32) << 8 | 20);
+            body.push(0xBF84_0002);
+            // v_add_nc_u32 v0, k % 61, v0; v_xor_b32 v0, v2, v0.
+            body.push(37 << 25 | (128 + k % 61));
+            body.push(29 << 25 | u32::from(vgpr(2)));
+        }
+        let shader = build_valu_cs(&body);
+        let bits = [0u32, !0, 1, 1 << 31, 0x5555_5555, 0x8421_0FF0, 0x1234_5678];
+        let cases: Vec<[u32; 4]> = bits.map(|x| [x, 0x0F1E_2D3C, 0, 0]).to_vec();
+        run_cases(&shader, &cases, |backend, [x, y, ..], got| {
+            let want = (0..N)
+                .filter(|k| x >> (k % 32) & 1 != 0)
+                .fold(0u32, |v, k| v.wrapping_add(k % 61) ^ y);
+            assert_eq!(got, want, "{backend}: {x:#010x}");
+        });
+    }
+
+    /// The forms the clean-up gives a legacy product by a constant and a maximum with zero
+    /// (`bitcode::opt`, `FLOATS`) have the bits of the general ones, which a program gets
+    /// that has the constant from its input: for zeros, denormals, infinities and NaNs of
+    /// either sign as for the rest. But for one: the maximum of zero and a negative denormal
+    /// is +0, as the console has it, where the general form takes the host's own maximum,
+    /// which may flush the denormal to -0 and give that.
+    #[test]
+    fn a_constant_factor_and_a_zero_bound_keep_the_general_forms_bits() {
+        // VOP2 `op v0, v1, v0`: v_mul_legacy_f32 7, v_max_f32 16.
+        let vop2 = |op: u32| op << 25 | 1 << 9 | u32::from(vgpr(0));
+        let factors = [
+            0x3F80_0000u32,
+            0x4120_0000,
+            0x0080_0000,
+            0x7F7F_FFFF,
+            0x3EAA_AAAB,
+        ];
+        // (No denormal: whether it is a zero is the host's to say, and WARP says otherwise
+        // of a constant than of an input.)
+        let others = [0xBF80_0000u32, 0, 0x8000_0000, 0x7F80_0000, 0x7FC0_0000];
+        let products = factors.iter().chain(&others).map(|&k| (7, k));
+        for (op, k) in products.chain([(16, 0), (16, 1 << 31), (16, 0x3F80_0000)]) {
+            // v_mov_b32 v0, the literal; v_mov_b32 v0, v2.
+            let known = build_valu_cs(&[vop1(1, 0, 0xFF), k, vop2(op)]);
+            let read = build_valu_cs(&[vop1(1, 0, vgpr(2)), vop2(op)]);
+            let cases: Vec<[u32; 4]> = floats_of_every_class()
+                .into_iter()
+                .map(|x| [x, k, 0, 0])
+                .collect();
+            let mut general = std::collections::HashMap::new();
+            run_cases(&read, &cases, |backend, [x, ..], got| {
+                general.insert((backend.to_owned(), x), got);
+            });
+            run_cases(&known, &cases, |backend, [x, ..], got| {
+                if op == 16 && k == 0 && (0x8000_0001..0x8080_0000).contains(&x) {
+                    assert_eq!(got, 0, "{backend}: the maximum of {x:#010x} and zero");
+                    return;
+                }
+                assert_eq!(
+                    got,
+                    general[&(backend.to_owned(), x)],
+                    "{backend}: op {op} of {x:#010x} and {k:#010x}"
+                );
+                let zero = f32::from_bits(x) == 0.0 || f32::from_bits(k) == 0.0;
+                if op == 7 && zero {
+                    assert_eq!(got, 0, "{backend}: {x:#010x} by {k:#010x}");
+                }
+            });
+        }
+    }
+
+    /// Legacy products, maxima and minima have the general forms' bits where the host's own
+    /// order of zeros stands for the tests (`bitcode::opt`, `ZEROS`): for every pair of
+    /// zeros, denormals, infinities, NaNs and numbers of either sign. WARP, whose maximum
+    /// does not order zeros, may give the other zero of two.
+    #[test]
+    fn a_hosts_order_of_zeros_keeps_the_general_forms_bits() {
+        let mut floats: Vec<u32> = vec![
+            0,
+            1,
+            0x007F_FFFF,
+            0x0080_0000,
+            0x1F80_0000,
+            0x3EAA_AAAB,
+            0x3F80_0000,
+            0x7F7F_FFFF,
+            0x7F80_0000,
+            0x7FC0_0000,
+            0x7FC0_1234,
+        ];
+        floats.extend(
+            floats_of_every_class()
+                .iter()
+                .step_by(97)
+                .map(|x| x & !(1 << 31)),
+        );
+        floats.extend(floats.clone().iter().map(|x| x | 1 << 31));
+        let cases: Vec<[u32; 4]> = floats
+            .iter()
+            .flat_map(|&x| floats.iter().map(move |&y| [x, y, 0, 0]))
+            .collect();
+        // VOP2 `op v0, v1, v2`: v_mul_legacy_f32 7, v_min_f32 15, v_max_f32 16.
+        for op in [7u32, 15, 16] {
+            let make = |on| with_ordered_zeros(on, || build_valu_cs(&[op << 25 | 2 << 9 | 257]));
+            let (general, short) = (make(false), make(true));
+            assert!(short.dxil.len() < general.dxil.len() || op == 7);
+            let mut want = std::collections::HashMap::new();
+            run_cases(&general, &cases, |backend, [x, y, ..], got| {
+                want.insert((backend.to_owned(), x, y), got);
+            });
+            run_cases(&short, &cases, |backend, [x, y, ..], got| {
+                let want = want[&(backend.to_owned(), x, y)];
+                let zeros = op != 7 && backend == "warp" && (x | y) << 1 == 0;
+                assert!(
+                    got == want || zeros && got << 1 == 0,
+                    "{backend}: op {op} of {x:#010x} and {y:#010x} gives {got:#010x}, \
+                     want {want:#010x}"
+                );
+            });
+        }
+    }
+
+    /// `v_perm_b32` with a constant selector on the host: the halves the title's packed
+    /// arithmetic picks, whole dwords, single bytes, signs and constants.
+    #[test]
+    fn constant_byte_permutes_pick_the_consoles_bytes() {
+        for sel in [
+            0x0302_0706,
+            0x0100_0504,
+            0x0302_0100,
+            0x0706_0504,
+            0x0405_0607,
+            0x0C0C_0501,
+            0x0B0A_0908,
+            0xFF0C_0A02,
+        ] {
+            // v_perm_b32 v0, v1, v2, the selector: a literal; a register a literal was put in;
+            // one of the dispatch's constants.
+            let of = |selector: u32| {
+                [
+                    0xD744_0000,
+                    u32::from(vgpr(1)) | u32::from(vgpr(2)) << 9 | selector << 18,
+                ]
+            };
+            let [literal, moved, computed] =
+                [0xFF, vgpr(5), vgpr(3)].map(|selector| of(selector.into()));
+            for body in [
+                vec![literal[0], literal[1], sel],
+                vec![vop1(0x01, 5, 0xFF), sel, moved[0], moved[1]],
+                computed.to_vec(),
+            ] {
+                let shader = build_valu_cs(&body);
+                let cases = [
+                    [0x1234_5678, 0x9ABC_DEF0, sel, 0],
+                    [0x8000_7FFF, 0x7F01_80FE, sel, 0],
+                ];
+                run_cases(&shader, &cases, |backend, [a, b, ..], got| {
+                    assert_eq!(got, super::permuted(a, b, sel), "{backend}: {sel:#010x}");
+                });
+            }
         }
     }
 

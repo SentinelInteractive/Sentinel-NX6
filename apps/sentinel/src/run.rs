@@ -329,6 +329,7 @@ pub fn run(
     sentinel_hle::modules::d3d12x::stacks_at_stall(sentinel_loader::dump_stacks);
     #[cfg(feature = "diagnostics")]
     diagnostics();
+    cpu_profile();
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
     crate::subrender::recording_threads(&hash, image.base());
     crate::title_patches::install(&hash, image.base(), image.info().size_of_image as usize);
@@ -1014,6 +1015,21 @@ fn dlss(hash: &str, image: &sentinel_loader::LoadedImage) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// `SENTINEL_IDLE_CAUSES=cpu`: what the busy threads do is sampled into
+/// `cpu-profile.txt` beside the frame trace (`SENTINEL_FRAME_CSV`).
+fn cpu_profile() {
+    if std::env::var_os("SENTINEL_IDLE_CAUSES").is_none_or(|v| !v.eq_ignore_ascii_case("cpu")) {
+        return;
+    }
+    match std::env::var_os("SENTINEL_FRAME_CSV") {
+        Some(trace) => {
+            let file = std::path::Path::new(&trace).with_file_name("cpu-profile.txt");
+            sentinel_loader::sample_cpu(file, sentinel_gpu::frame_state);
+        }
+        None => tracing::warn!("cpu profile: SENTINEL_IDLE_CAUSES=cpu needs SENTINEL_FRAME_CSV; not made"),
+    }
 }
 
 /// The debugging aids (README): scheduled stack dumps.

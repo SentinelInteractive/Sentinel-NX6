@@ -446,6 +446,12 @@ pub(crate) fn submit_begin() {
     mark(api, frame, Kind::SubmitStart);
 }
 
+/// Whether the mode is on: it is told of submissions and presents as the
+/// title makes them.
+pub(crate) fn told() -> bool {
+    api().is_some()
+}
+
 /// The title presents: the frame its submission ends and its present
 /// begins with, for [`present_end`]; 0 without the mode.
 pub(crate) fn present_begin() -> u64 {

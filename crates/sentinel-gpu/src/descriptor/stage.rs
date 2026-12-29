@@ -876,7 +876,7 @@ pub(crate) struct Kept {
 /// The kept views of table entries, by the entry's index, in pages made at
 /// their first use.
 #[derive(Default)]
-struct Entry {
+pub(crate) struct Entry {
     /// The record words it answers and its slot: the generation (with
     /// [`TEXTURE`] for what it views) above, the heap slot below; 0 none.
     key: AtomicU64,
@@ -1244,6 +1244,100 @@ pub(crate) fn quick(r: &Record) -> Option<Quick> {
             })
         }
         _ => None,
+    }
+}
+
+/// Where a record's staged view is found, for [`Ahead::view`].
+pub(crate) enum Ahead {
+    Nothing,
+    /// The entry of a table that names it.
+    Entry(&'static Entry),
+    /// The slot of a set's that has it.
+    Framed(&'static AtomicPtr<Framed>),
+}
+
+/// Asks into the caches what [`quick`], [`take`] and [`find`] load first for
+/// the record of these words (`crate::perf_flags::entries_ahead`). A hint
+/// alone: the words may be parts of two writes or of no view, nothing is
+/// made, and what is found is for [`Ahead::view`] and no other use.
+pub(crate) fn ahead(words: &[u64; 4]) -> Ahead {
+    let word = |n: usize| (words[n / 2] >> (32 * (n % 2))) as u32;
+    if word(0) != super::VIEW_TAG {
+        return Ahead::Nothing;
+    }
+    let entry = |e: Option<&'static Entry>| match e {
+        Some(e) => {
+            crate::bindahead::fetch_at(std::ptr::from_ref(&e.key) as usize);
+            crate::bindahead::fetch_at(std::ptr::from_ref(&e.view) as usize);
+            Ahead::Entry(e)
+        }
+        None => Ahead::Nothing,
+    };
+    // (`Record::carried`: the slot first, its place and check last.)
+    match (word(2) >> KIND_SHIFT, word(6), word(7)) {
+        (0, ..) => entry(entry_made(word(1))),
+        (PLACED | MIP, ENTRY, _) => entry(PLACED_TABLE.made(word(3))),
+        (PLACED, place, check) if check != 0 && place != BYTES => {
+            let slot = word(3) as usize;
+            match heap().and_then(|h| Some((h.owner.get(slot)?, h.framed.get(slot)?))) {
+                Some((owner, framed)) => {
+                    crate::bindahead::fetch_at(std::ptr::from_ref(owner) as usize);
+                    crate::bindahead::fetch_at(std::ptr::from_ref(framed) as usize);
+                    Ahead::Framed(framed)
+                }
+                None => Ahead::Nothing,
+            }
+        }
+        _ => Ahead::Nothing,
+    }
+}
+
+impl Ahead {
+    /// Asks for the view itself, but for one whose heap slot is `known` (the
+    /// list has it ready, most likely, and looks at the key alone). The
+    /// view's place is read and only its address used: it may be let go
+    /// meanwhile.
+    pub(crate) fn view(&self, known: impl Fn(u32) -> bool) {
+        use std::mem::offset_of;
+        let fetch = |view: usize, offsets: [usize; 4]| {
+            if view != 0 {
+                for offset in offsets {
+                    crate::bindahead::fetch_at(view.wrapping_add(offset));
+                }
+            }
+        };
+        match self {
+            Ahead::Nothing => {}
+            Ahead::Entry(e) => {
+                let key = e.key.load(Relaxed);
+                if key == 0 || known(key as u32) {
+                    return;
+                }
+                let resolved = if (key >> 32) as u32 & TEXTURE != 0 {
+                    offset_of!(Kept, texture)
+                } else {
+                    offset_of!(Kept, resolved)
+                };
+                fetch(
+                    e.view.load(Relaxed) as usize,
+                    [
+                        offset_of!(Kept, staged),
+                        offset_of!(Kept, key),
+                        offset_of!(Kept, view),
+                        resolved,
+                    ],
+                );
+            }
+            Ahead::Framed(framed) => fetch(
+                framed.load(Relaxed) as usize,
+                [
+                    offset_of!(Framed, slot),
+                    offset_of!(Framed, view),
+                    offset_of!(Framed, range),
+                    offset_of!(Framed, resolved),
+                ],
+            ),
+        }
     }
 }
 
@@ -2868,4 +2962,69 @@ pub(crate) fn line(frames: f64) {
         per(N::EndedSets.into()),
     );
     ways::line(frames);
+}
+
+#[cfg(test)]
+mod ahead_tests {
+    use super::*;
+
+    fn words(of: [u32; 8]) -> [u64; 4] {
+        std::array::from_fn(|n| u64::from(of[2 * n]) | u64::from(of[2 * n + 1]) << 32)
+    }
+
+    const TAG: u32 = crate::descriptor::VIEW_TAG;
+
+    #[test]
+    fn a_table_record_names_its_entry() {
+        // (The last page: no other test's views reach it.)
+        let i = (PAGE * PAGES - 1) as u32;
+        assert!(matches!(
+            ahead(&words([TAG, i, 7, 0, 0, 0, 0, 0])),
+            Ahead::Nothing
+        ));
+        assert!(entry_made(i).is_none(), "a hint makes no page");
+        let made = entry(i).unwrap();
+        let found = ahead(&words([TAG, i, 7, 0, 0, 0, 0, 0]));
+        assert!(matches!(found, Ahead::Entry(e) if std::ptr::eq(e, made)));
+        // An entry with no view, then one whose view's address is no
+        // memory: its address alone is used.
+        found.view(|_| panic!("no view, no slot"));
+        made.view.store(8 as *mut Kept, Relaxed);
+        for flags in [7, 7 | TEXTURE] {
+            made.key.store(u64::from(flags) << 32 | 42, Relaxed);
+            found.view(|slot| {
+                assert_eq!(slot, 42);
+                false
+            });
+        }
+        found.view(|_| true);
+        made.view.store(std::ptr::null_mut(), Relaxed);
+        made.key.store(0, Relaxed);
+    }
+
+    #[test]
+    fn a_placed_record_names_the_entry_it_carries() {
+        let i = (PAGE * PAGES - 1) as u32;
+        let made = PLACED_TABLE.entry(i).unwrap();
+        for kind in [PLACED, MIP] {
+            let found = ahead(&words([TAG, 1, kind << KIND_SHIFT, i, 1, 0, ENTRY, 9]));
+            assert!(matches!(found, Ahead::Entry(e) if std::ptr::eq(e, made)));
+        }
+    }
+
+    #[test]
+    fn words_of_no_staged_view_name_nothing() {
+        for of in [
+            [0; 8],
+            [u32::MAX; 8],
+            [TAG, u32::MAX, 7, 0, 0, 0, 0, 0],
+            [TAG, 1, crate::descriptor::CONSTANT << KIND_SHIFT, 0, 0, 0, 0, 0],
+            [TAG, 1, PLACED << KIND_SHIFT, u32::MAX, 0, 0, ENTRY, 1],
+            [TAG, 1, PLACED << KIND_SHIFT, 1, 0, 0, BYTES, 1],
+            [TAG, 1, PLACED << KIND_SHIFT, u32::MAX, 0, 0, 0, 1],
+            [TAG, 1, PLACED << KIND_SHIFT, 0, 0, 0, 0, 0],
+        ] {
+            assert!(matches!(ahead(&words(of)), Ahead::Nothing), "{of:x?}");
+        }
+    }
 }

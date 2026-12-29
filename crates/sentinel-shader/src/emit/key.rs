@@ -26,7 +26,7 @@
 use std::sync::OnceLock;
 
 /// Raised for a change to what the translation makes on every host.
-pub const EPOCH: u32 = 1;
+pub const EPOCH: u32 = 4;
 
 /// The code paths only some hosts take, each with its revision ([`active`]
 /// says which a host takes). Raised for a change to what that path makes.
@@ -49,6 +49,11 @@ pub const REVISIONS: &[(&str, u32)] = &[
     // AMD: a scalar descriptor joined after a per-lane skip made non-uniform, not widened
     // (`lower::Lower::split_join`).
     ("amd_split_joins", 1),
+    // 16-bit float arithmetic as the host's own (`native_halves`).
+    ("native_halves", 1),
+    // Maxima and legacy products by the host's order of zeros (`ordered_zeros`).
+    // 2: no first-lane reads of what is a scalar anyway.
+    ("ordered_zeros", 2),
 ];
 
 /// Whether this host takes the path of the revision named `name`; one not
@@ -64,6 +69,8 @@ fn takes(name: &str) -> bool {
         "mesh_counts_exact" => lower::mesh_counts_exact(),
         "mesh_edge_flags" => super::mesh_edge_flags(),
         "amd_split_joins" => lower::host_is_amd(),
+        "native_halves" => lower::native_halves(),
+        "ordered_zeros" => lower::ordered_zeros(),
         _ => true,
     }
 }

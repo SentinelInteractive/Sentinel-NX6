@@ -554,6 +554,16 @@ pub(crate) fn take() -> Vec<Op> {
     std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
+#[cfg(test)]
+pub(crate) fn queue_for_test(op: Op) {
+    queue([op]);
+}
+
+/// Whether anything does ([`take`]).
+pub(crate) fn waiting() -> bool {
+    !OPS.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+}
+
 /// The record of `handle`, or the premise its use breaks: not of a
 /// handle's shape or never handed out ([`UNKNOWN`]), released ([`STALE`]).
 fn record(m: &mut Mips, handle: u64) -> Result<&mut Record, usize> {
@@ -2012,7 +2022,7 @@ impl Store {
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
         self.going
-            .push_back((crate::host::started(), frame, s.bytes));
+            .push_back((crate::submitline::due(), frame, s.bytes));
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);

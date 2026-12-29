@@ -112,8 +112,10 @@ pub(crate) struct Pending {
 impl Pending {
     const BYTES: u64 = 2 << 20;
     const COPIES: u32 = 512;
-    /// Each a quarter of that with `SENTINEL_SMALL_COPY_BATCHES`: the copies
-    /// start sooner, in more lists.
+    /// Each a quarter of that with `SENTINEL_SMALL_COPY_BATCHES`, and while the
+    /// graphics queue stands dry (`crate::host::idlefeed`) or the worker may
+    /// send beside a submission (`crate::host::copywindow`): the copies start
+    /// sooner, in more lists.
     const SMALL: u32 = 4;
 
     pub(crate) const fn new() -> Self {
@@ -125,7 +127,9 @@ impl Pending {
 
     /// Counts a staged copy; true if the worker is to be woken now.
     pub(crate) fn add(&mut self, len: u64) -> bool {
-        let small = crate::perf_flags::small_copy_batches();
+        let small = crate::host::copywindow::open()
+            || crate::host::idlefeed::feeds()
+            || crate::perf_flags::small_copy_batches();
         self.add_to(len, if small { Self::SMALL } else { 1 })
     }
 
@@ -1939,6 +1943,11 @@ fn lie_line(frames: f64) {
 /// Whether copies wait for a submission ([`send`]).
 pub(crate) fn queued() -> bool {
     QUEUED.load(Ordering::Acquire)
+}
+
+/// Whether the copies queued are next to nothing (`crate::host::copywindow`).
+pub(crate) fn few_queued() -> bool {
+    crate::host::copywindow::few(feed().queued.iter().map(|q| q.len))
 }
 
 /// Drains queued fed-heap copies for submission `number` so `Host::submit`

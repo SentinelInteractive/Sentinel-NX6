@@ -37,6 +37,17 @@
 //!   writable view of memory its read-only views lie in (one of the whole
 //!   graphics heap, where its constants are).
 //!
+//! - [`FLOATS`]: two forms the lowering guards against a zero's sign, by a
+//!   cheaper one with the console's bits for every input, once the constant in
+//!   them shows ([`Module::plain_zero`]): the console's legacy product by a
+//!   positive constant, and its maximum with zero.
+//! - [`ZEROS`]: the console's maxima and minima as the host's own, and one test
+//!   for two in its legacy products, on hosts that order zeros (`zeros.rs`).
+//! - [`SCALARS`]: first-lane reads of values made of constants alone, in pixel
+//!   programs (`scalars.rs`).
+//! - [`BRANCHES`]: in a compute program made of branches the whole wave takes
+//!   one way, those branches say so (`uniform.rs`).
+//!
 //! Which passes run is `emit::shader_opt()` (`SENTINEL_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
 
@@ -61,13 +72,24 @@ pub const LOADS: u32 = 16;
 /// One read for one place of a buffer the program cannot change, over the
 /// blocks above it.
 pub const FIXED: u32 = 64;
+/// Legacy products by a constant and maxima with zero, without the tests
+/// for a zero's sign they were made with.
+pub const FLOATS: u32 = 128;
+/// Branches every lane takes the same way made on the first lane's condition,
+/// in a program of many (`Module::share_branches`).
+pub const BRANCHES: u32 = 256;
+/// The rules for zeros by operations that order them (`Module::ordered_zeros`).
+pub const ZEROS: u32 = 512;
+/// First-lane reads of what is one value anyway (`Module::plain_scalars`).
+pub const SCALARS: u32 = 1024;
 /// Not a pass over the module: the lowering of a first-lane read in a
 /// wave64 program run as two host waves skips the exchange that asks which
 /// half has a lane where every lane is in EXEC (`lower.rs`,
 /// `v_readfirstlane_b32`).
 pub const FIRST: u32 = 32;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED;
+pub const MODULE: u32 =
+    DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | FLOATS | BRANCHES | ZEROS | SCALARS;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
 
@@ -104,11 +126,11 @@ enum Key {
 
 /// The blocks reached from the entry, each after the blocks that dominate
 /// it, and each block's children in the dominator tree.
-struct Tree {
-    order: Vec<usize>,
-    children: Vec<Vec<usize>>,
+pub(super) struct Tree {
+    pub order: Vec<usize>,
+    pub children: Vec<Vec<usize>>,
     /// Per block: the reached blocks that branch to it, once per edge.
-    preds: Vec<Vec<usize>>,
+    pub preds: Vec<Vec<usize>>,
 }
 
 /// The comparison that holds exactly when `p` does not (floats 0-15,
@@ -169,7 +191,7 @@ fn resolve(repl: &[Option<V>], mut v: V) -> V {
 }
 
 /// Replaces every value `op` reads by `f` of it.
-fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
+pub(super) fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
     match op {
         Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
             *a = f(*a);
@@ -229,6 +251,9 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
+        if passes & SCALARS != 0 {
+            self.plain_scalars();
+        }
         if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
@@ -243,8 +268,104 @@ impl Module {
                 }
             }
         }
+        if passes & FLOATS != 0 {
+            self.plain_zeros();
+        }
+        if passes & ZEROS != 0 {
+            self.ordered_zeros();
+        }
         if passes & DEAD != 0 {
             self.drop_dead();
+        }
+        // Last: it only changes what the branches read.
+        if passes & BRANCHES != 0 {
+            self.share_branches();
+        }
+    }
+
+    /// [`FLOATS`]: every select [`Self::plain_zero`] has a cheaper form of.
+    /// The tests left without a reader are for [`DEAD`].
+    fn plain_zeros(&mut self) {
+        for b in 0..self.blocks.len() {
+            let body = std::mem::take(&mut self.blocks[b].body);
+            for i in body {
+                if let Some((first, then)) = self.plain_zero(i) {
+                    // The new instruction goes before the one it is read by.
+                    let read = self.push(b, first.0, first.1);
+                    self.insts[i as usize].op = then(read);
+                }
+                self.blocks[b].body.push(i);
+            }
+        }
+    }
+
+    /// If select `i` is one of these, the instruction to put before it and
+    /// what `i` then is, given that one's result:
+    ///
+    /// - `x == 0 ? +0 : x * k` with `k` a constant above zero, neither
+    ///   denormal nor infinite: the legacy product (`legacy_mul`), here
+    ///   `(x + 0.0) * k`. The two products differ for a zero alone, whose
+    ///   sign the legacy one drops: `x + 0.0` drops it (-0 + +0 is +0) and
+    ///   gives any other `x`. A denormal is a zero to the comparison where
+    ///   the host flushes it, and to the sum there too.
+    /// - `(bits(x) & 0x7fffffff) == 0 ? +0 : FMax(x, +0)`: the console's
+    ///   maximum with zero (`max_min`), here `x > 0 ? x : +0`: `x` where it
+    ///   is above zero, else +0 (either zero, a negative, a NaN). A negative
+    ///   denormal gives +0 too, as on the console, where a host whose FMax
+    ///   flushes it first could give -0.
+    fn plain_zero(&self, i: u32) -> Option<((Ty, Op), Box<dyn Fn(V) -> Op>)> {
+        let op = |v: V| match v {
+            V::Inst(i) => Some(&self.insts[i as usize].op),
+            _ => None,
+        };
+        let &Op::Select(test, zero, other) = &self.insts[i as usize].op else {
+            return None;
+        };
+        if self.f32_bits(zero) != Some(0) {
+            return None;
+        }
+        let &Op::Cmp(p, x, against) = op(test)? else {
+            return None;
+        };
+        match *op(other)? {
+            Op::Bin(Bin::Mul, l, r) if p == pred::OEQ && against == zero => {
+                let k = if l == x { r } else { l };
+                if l != x && r != x || !(0x0080_0000..0x7F80_0000).contains(&self.f32_bits(k)?) {
+                    return None;
+                }
+                let ty = self.type_of(x);
+                let sum = Op::Bin(Bin::Add, x, zero);
+                Some(((ty, sum), Box::new(move |x| Op::Bin(Bin::Mul, x, k))))
+            }
+            Op::Call(f, ref args)
+                if p == pred::EQ
+                    && self.int_k(against) == Some((32, 0))
+                    && self.funcs[f as usize].name == "dx.op.binary.f32"
+                    && self.int_k(args[0]) == Some((32, 35)) =>
+            {
+                let float = match (args[1] == zero, args[2] == zero) {
+                    (true, false) => args[2],
+                    (false, true) => args[1],
+                    _ => return None,
+                };
+                let &Op::Bin(Bin::And, l, r) = op(x)? else {
+                    return None;
+                };
+                let magnitude = Some((32, 0x7FFF_FFFF));
+                let bits = match (self.int_k(l) == magnitude, self.int_k(r) == magnitude) {
+                    (false, true) => l,
+                    (true, false) => r,
+                    _ => return None,
+                };
+                let is = |of: V, from: V| matches!(op(of), Some(&Op::Cast(Cast::Bitcast, y)) if y == from);
+                if !is(bits, float) && !is(float, bits) {
+                    return None;
+                }
+                let above = Op::Cmp(pred::OGT, float, zero);
+                let ty = self.type_of(test);
+                Some(((ty, above), Box::new(move |t| Op::Select(t, float, zero))))
+            }
+            _ => None,
         }
     }
 
@@ -272,7 +393,7 @@ impl Module {
         seen
     }
 
-    fn dominator_tree(&self) -> Tree {
+    pub(super) fn dominator_tree(&self) -> Tree {
         let n = self.blocks.len();
         let succs = |b: usize| successors(self.blocks[b].term);
         // Reverse postorder, as `write` lays the blocks out.
@@ -402,7 +523,7 @@ impl Module {
     }
 
     /// An integer constant's width and value (the bits of that width).
-    fn int_k(&self, v: V) -> Option<(u32, u64)> {
+    pub(super) fn int_k(&self, v: V) -> Option<(u32, u64)> {
         let V::Const(i) = v else { return None };
         let (ty, Const::Int(x)) = &self.consts[i as usize] else {
             return None;
@@ -582,7 +703,11 @@ impl Module {
                         }
                         let V::Const(c) = x else { return None };
                         let to_float = matches!(self.types[ty.0 as usize], TypeDef::Float);
+                        let to_half = matches!(self.types[ty.0 as usize], TypeDef::Half);
                         match self.consts[c as usize].1 {
+                            Const::Int(bits) if to_half && self.int_bits(from) == Some(16) => {
+                                Some(self.f16(bits as u16))
+                            }
                             Const::Int(bits) if to_float && self.int_bits(from) == Some(32) => {
                                 Some(self.f32(bits as u32))
                             }
@@ -1196,6 +1321,52 @@ impl Module {
             if let MdDef::Value(_, V::Func(f)) = md {
                 *f = new[*f as usize];
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A function of one block that stores `x == 0 ? +0 : x * k`, cleaned up; how many
+    /// comparisons and sums are left.
+    fn product_by(k: u32) -> (usize, usize) {
+        let mut m = Module::default();
+        let b = m.new_block();
+        let f32t = m.float();
+        let ty = m.func_ty(f32t, Vec::new());
+        let input = m.function("input", ty, Some(Attr::ReadNone), false);
+        let x = m.call(b, input, Vec::new());
+        let (zero, k) = (m.f32(0), m.f32(k));
+        let product = m.bin(b, Bin::Mul, x, k);
+        let is_zero = m.cmp(b, pred::OEQ, x, zero);
+        let r = m.select(b, is_zero, zero, product);
+        let void = m.void();
+        let ty = m.func_ty(void, vec![f32t]);
+        let output = m.function("output", ty, None, false);
+        m.call(b, output, vec![r]);
+        m.terminate(b, Term::Ret);
+        m.optimise(ALL);
+        let count = |f: fn(&Op) -> bool| {
+            let body = m.blocks[b].body.iter();
+            body.filter(|&&i| f(&m.insts[i as usize].op)).count()
+        };
+        (
+            count(|op| matches!(op, Op::Cmp(..) | Op::Select(..))),
+            count(|op| matches!(op, Op::Bin(Bin::Add, ..))),
+        )
+    }
+
+    /// The test goes for a normal constant above zero, and stays for one whose product
+    /// with a zero is not +0 without it.
+    #[test]
+    fn a_legacy_product_loses_its_test_only_where_the_sum_stands_for_it() {
+        for k in [0x3F80_0000, 0x0080_0000, 0x7F7F_FFFF] {
+            assert_eq!(product_by(k), (0, 1), "{k:#x}");
+        }
+        for k in [0xBF80_0000, 0, 1 << 31, 1, 0x7F80_0000, 0x7FC0_0000] {
+            assert_eq!(product_by(k), (2, 0), "{k:#x}");
         }
     }
 }

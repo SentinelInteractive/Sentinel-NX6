@@ -123,6 +123,23 @@ pub fn sample_callers(return_pc: u64) -> (usize, Vec<(u32, usize, u64)>) {
 }
 
 fn walk_threads(filter: Option<u64>, start: impl FnOnce(usize), mut visit: impl FnMut(u32, HANDLE, &[u64], (i32, i32))) {
+    let ids = thread_ids();
+    start(ids.len());
+    open_each(ids, |id, thread| {
+        let (frames, priorities) = frames_of(thread, filter);
+        visit(id, thread, &frames, priorities);
+        false
+    });
+}
+
+/// Opens each thread of the process but this one for `visit`, which says
+/// whether it keeps the handle.
+pub(crate) fn open_threads(visit: impl FnMut(u32, HANDLE) -> bool) {
+    open_each(thread_ids(), visit);
+}
+
+/// The process's threads but this one.
+fn thread_ids() -> Vec<u32> {
     // SAFETY: plain queries and a snapshot of this process's threads.
     let (me, process, snapshot) = unsafe {
         (
@@ -131,10 +148,10 @@ fn walk_threads(filter: Option<u64>, start: impl FnOnce(usize), mut visit: impl 
             CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0),
         )
     };
-    if snapshot == INVALID_HANDLE_VALUE {
-        return;
-    }
     let mut ids = Vec::new();
+    if snapshot == INVALID_HANDLE_VALUE {
+        return ids;
+    }
     // SAFETY: zeroed is a valid THREADENTRY32; its size is set before use.
     let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
     entry.dwSize = size_of::<THREADENTRY32>() as u32;
@@ -149,7 +166,12 @@ fn walk_threads(filter: Option<u64>, start: impl FnOnce(usize), mut visit: impl 
     }
     // SAFETY: we opened it.
     unsafe { CloseHandle(snapshot) };
-    start(ids.len());
+    ids
+}
+
+fn open_each(ids: Vec<u32>, mut visit: impl FnMut(u32, HANDLE) -> bool) {
+    // SAFETY: a plain query.
+    let process = unsafe { GetCurrentProcessId() };
     for id in ids {
         // SAFETY: opens a thread of our own process.
         let thread = unsafe {
@@ -163,9 +185,8 @@ fn walk_threads(filter: Option<u64>, start: impl FnOnce(usize), mut visit: impl 
             continue;
         }
         // A TID may have been reused between the snapshot and OpenThread.
-        if unsafe { windows_sys::Win32::System::Threading::GetProcessIdOfThread(thread) } == process {
-            let (frames, priorities) = frames_of(thread, filter);
-            visit(id, thread, &frames, priorities);
+        if unsafe { windows_sys::Win32::System::Threading::GetProcessIdOfThread(thread) } == process && visit(id, thread) {
+            continue;
         }
         // SAFETY: we opened it.
         unsafe { CloseHandle(thread) };
@@ -252,7 +273,7 @@ fn frames_of(thread: HANDLE, filter: Option<u64>) -> (Vec<u64>, (i32, i32)) {
     (frames, (info.priority, info.base_priority))
 }
 
-fn start_of(thread: HANDLE) -> usize {
+pub(crate) fn start_of(thread: HANDLE) -> usize {
     let mut start = 0usize;
     // SAFETY: writes one pointer-sized start address.
     unsafe {
@@ -267,7 +288,7 @@ fn start_of(thread: HANDLE) -> usize {
     start
 }
 
-fn name_of(thread: HANDLE) -> String {
+pub(crate) fn name_of(thread: HANDLE) -> String {
     let mut name = std::ptr::null_mut();
     // SAFETY: the system allocates the string; we free it with LocalFree.
     unsafe {

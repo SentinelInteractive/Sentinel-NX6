@@ -161,6 +161,8 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         // settled, which sets it.
         if crate::host::late() {
             drop(waiters);
+            // (The signal may still wait on the line of submissions.)
+            crate::submitline::drain();
             crate::host::settle_for_fence();
             if fence.value.load(Ordering::Acquire) >= value {
                 return S_OK;
@@ -236,6 +238,12 @@ static FUNCTIONS: Table<24> = {
     f[12] = gpu_address as *const (); // 0x60
     Table(f)
 };
+
+/// The title's blocking wait (no event).
+#[cfg(all(test, not(feature = "diagnostics")))]
+pub(crate) fn block(fence: This, value: u64) -> HRESULT {
+    set_event_on_completion(fence, value, std::ptr::null_mut())
+}
 
 #[cfg(test)]
 mod tests {

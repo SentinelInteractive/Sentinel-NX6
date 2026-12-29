@@ -303,6 +303,81 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 //
 // A present runs what queues still hold: a wait is not kept across frames.
 
+/// A call of the title's on a queue, waiting its turn on the line of
+/// submissions (`crate::submitline`).
+pub(crate) enum Job {
+    /// Lists without waits: the queue, what was taken from them and the order
+    /// they run in.
+    Run(usize, Vec<crate::list::Detached>, Vec<usize>, crate::dlssfg::Taken),
+    /// A signal: the queue, the fence and the value.
+    Signal(usize, usize, u64),
+    Present(Shown),
+}
+
+// SAFETY: host lists and D3D12 objects (free-threaded), used by one thread
+// at a time: the title's gave them up with its call. The queue and the fence
+// are addresses of the title's objects: a queue is released in its place in
+// the line ([`release`]), and a fence is kept by the title until its value is
+// reached, as for a signal behind the flights ([`crate::host::late_signal`]).
+unsafe impl Send for Job {}
+
+impl Job {
+    /// Whether it makes a submission.
+    pub(crate) fn starts(&self) -> bool {
+        !matches!(self, Job::Signal(..))
+    }
+
+    pub(crate) fn run(self) {
+        match self {
+            Job::Run(q, taken, order, noted) => {
+                let _call = crate::waitcause::submit_call();
+                let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
+                run_taken(q as This, taken, order);
+                crate::dlssfg::submitted(noted);
+                let _release = crate::waitcause::phase(crate::waitcause::SubmitPhase::Release);
+                release_held(false, Releaser::Queue);
+            }
+            Job::Signal(q, fence, value) => {
+                signal_now(q as This, fence as This, value);
+            }
+            Job::Present(shown) => present_now(shown),
+        }
+    }
+}
+
+/// Whether the title's submissions may be made by the layer's thread now:
+/// nothing on it is counted or paced by the title's own calls, no queue holds
+/// anything back (what follows a wait is given to the queue by the title's
+/// thread, which looks at what is free to run), and a submission is one
+/// flight (`crate::submitline::due` counts it as one).
+fn lines_up() -> bool {
+    !cfg!(feature = "diagnostics")
+        && crate::perf_flags::submit_line()
+        && crate::host::late()
+        && !crate::submitline::inside()
+        && !crate::perf_flags::early_start()
+        && !crate::dlssfg::generates()
+        && !crate::reflex::told()
+        && lock(&WAITING).is_empty()
+}
+
+/// Lists without waits go to the card, or behind what their queue holds by
+/// now.
+fn run_taken(this: This, taken: Vec<crate::list::Detached>, order: Vec<usize>) {
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    {
+        let mut held = lock(&queue(this).held);
+        if !held.is_empty() {
+            held.push(Held::Run(taken, order, [0; 2]));
+            return;
+        }
+    }
+    let _sending = lock(&queue(this).sending);
+    host.execute_in_parts(taken, order, crate::queues::for_kind(queue(this).kind), [0; 2]);
+}
+
 /// A submission to a queue whose lists are cut at their waits.
 /// The lists before the first one that waits run at once if the queue
 /// holds nothing; the rest goes behind what the queue holds, part by part
@@ -376,7 +451,7 @@ fn submit_cut(this: This, lists: &[This]) {
     // An upscaler dispatch among them is the one the next present's frame
     // generation goes by, whether its list runs now or is held at a wait:
     // the present runs what the queues still hold before it shows anything.
-    crate::dlssfg::submitted(lists);
+    crate::dlssfg::submitted(crate::dlssfg::take(lists));
     if first < lists.len() {
         let parts = {
             let _detach = crate::waitcause::phase(crate::waitcause::SubmitPhase::Detach);
@@ -804,6 +879,10 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
 /// one finds it there freed. A release that leaves a reference takes
 /// neither.
 extern "system" fn release(this: This) -> u32 {
+    // (What it was given before is made first.)
+    crate::submitline::alone(|| release_now(this))
+}
+fn release_now(this: This) -> u32 {
     let mut held_releasing = false;
     let count = object::release_boxed_held::<Queue, _>(this, || {
         let one = releasing(Releaser::Queue);
@@ -827,7 +906,6 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if lists.is_null() {
         return;
     }
-    let _call = crate::waitcause::submit_call();
     let _timed = crate::framewaits::call(crate::framewaits::Call::Execute);
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
@@ -845,7 +923,20 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             lists.iter().flat_map(|&l| crate::list::host_parts(l)),
         );
         if !this.is_null() {
-            submit_cut(this, lists);
+            if lines_up() && !lists.iter().any(|&l| crate::list::cut_list(l)) {
+                let (taken, order) = {
+                    let _detach =
+                        crate::waitcause::phase(crate::waitcause::SubmitPhase::Detach);
+                    crate::list::detach(lists)
+                };
+                let noted = crate::dlssfg::take(lists);
+                crate::submitline::push(Job::Run(this as usize, taken, order, noted), true);
+                return;
+            }
+            crate::submitline::alone(|| {
+                let _call = crate::waitcause::submit_call();
+                submit_cut(this, lists);
+            });
             return;
         }
         let kept = hold(this, || {
@@ -941,6 +1032,14 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Signal);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Signal);
     crate::framewaits::signalled(fence as usize, value);
+    // Behind the submissions that wait their turn; with none, now.
+    if lines_up() && !this.is_null() && !crate::submitline::idle() {
+        crate::submitline::push(Job::Signal(this as usize, fence as usize, value), false);
+        return S_OK;
+    }
+    crate::submitline::alone(|| signal_now(this, fence, value))
+}
+fn signal_now(this: This, fence: This, value: u64) -> HRESULT {
     // A queue that waits signals after what it holds.
     if hold(this, || Held::Signal(fence as usize, value)) {
         return S_OK;
@@ -966,6 +1065,9 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     }
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Wait);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Wait);
+    crate::submitline::alone(|| wait_now(this, fence, value))
+}
+fn wait_now(this: This, fence: This, value: u64) -> HRESULT {
     if !this.is_null() {
         let now = crate::fence::value(fence);
         // Whether the title uses this at all (the first calls).
@@ -1161,9 +1263,64 @@ extern "system" fn present(
     _parameters: *const u8,
 ) -> HRESULT {
     sentinel_tracy::title_thread_name("title: presents");
+    let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
+    /// The place of the last present given to the line.
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    // The one before is shown first: the title is held to one present ahead.
+    crate::submitline::wait(LAST.load(Ordering::Acquire));
+    let shown = Shown::of(planes, plane_parameters);
+    if lines_up()
+        && let Some(host) = crate::host::host()
+        && let Some((texture, _)) = &shown.first
+        && host.presents_as_is(texture, FRAMES.load(Ordering::Relaxed) + 1)
+    {
+        LAST.store(crate::submitline::push(Job::Present(shown), true), Ordering::Release);
+        return S_OK;
+    }
+    crate::submitline::alone(|| present_now(shown));
+    S_OK
+}
+
+/// What a present shows, taken from the title's parameters: they are its own
+/// again once its call returns.
+pub(crate) struct Shown {
+    /// The first plane's first resource, and its host copy.
+    first: Option<(std::sync::Arc<crate::resource::HostTexture>, usize)>,
+    /// The planes after the first, each by its first resource.
+    over: Vec<std::sync::Arc<crate::resource::HostTexture>>,
+}
+
+impl Shown {
+    fn of(planes: u32, plane_parameters: *const Plane) -> Shown {
+        let mut shown = Shown { first: None, over: Vec::new() };
+        if planes > 0
+            // SAFETY: the title passes `planes` plane descriptions.
+            && let Some(plane) = unsafe { plane_parameters.as_ref() }
+            && plane.count > 0
+            && !plane.resources.is_null()
+            // SAFETY: the plane lists `count` resources.
+            && let resource = unsafe { *plane.resources }
+            && let Some((texture, _)) = crate::resource::host_side(resource)
+        {
+            shown.first = Some((texture, resource as usize));
+            shown.over = (1..planes as usize)
+                // SAFETY: the title passes `planes` plane descriptions; each
+                // lists `count` resources.
+                .filter_map(|i| unsafe {
+                    let plane = &*plane_parameters.add(i);
+                    (plane.count > 0 && !plane.resources.is_null())
+                        .then(|| crate::resource::host_copy(*plane.resources))
+                        .flatten()
+                })
+                .collect();
+        }
+        shown
+    }
+}
+
+fn present_now(shown: Shown) {
     let profile = crate::frame_profile::start();
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
-    let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
     #[cfg(feature = "diagnostics")]
     crate::copystat::present_begins();
     #[cfg(feature = "diagnostics")]
@@ -1228,39 +1385,22 @@ extern "system" fn present(
         crate::capture::dump_targets(frame);
     }
     let mut host_present_returned = false;
-    if planes > 0
-        // SAFETY: the title passes `planes` plane descriptions.
-        && let Some(plane) = unsafe { plane_parameters.as_ref() }
-        && plane.count > 0
-        && !plane.resources.is_null()
-        // SAFETY: the plane lists `count` resources.
-        && let resource = unsafe { *plane.resources }
-        && let Some((texture, _)) = crate::resource::host_side(resource)
+    if let Some((texture, resource)) = &shown.first
         && let Some(host) = crate::host::host()
     {
         #[cfg(feature = "diagnostics")]
         if crate::capture::listed(frame) {
-            tracing::debug!(frame, resource = ?resource, layouts = ?texture.layouts(), "present: a captured frame's picture");
+            tracing::debug!(frame, resource = format_args!("{resource:#x}"), layouts = ?texture.layouts(), "present: a captured frame's picture");
         }
-        // The planes after the first, each by its first resource.
-        let over: Vec<_> = (1..planes as usize)
-            // SAFETY: the title passes `planes` plane descriptions; each
-            // lists `count` resources.
-            .filter_map(|i| unsafe {
-                let plane = &*plane_parameters.add(i);
-                (plane.count > 0 && !plane.resources.is_null())
-                    .then(|| crate::resource::host_copy(*plane.resources))
-                    .flatten()
-            })
-            .collect();
+        let over = &shown.over;
         let reflex = crate::reflex::present_begin();
-        let shown = host.present(&texture, &over, frame);
+        let shown = host.present(texture, over, frame);
         host_present_returned = true;
         crate::reflex::present_end(reflex);
         #[cfg(feature = "diagnostics")]
-        blinks(frame, resource, shown);
+        blinks(frame, *resource as This, shown);
         #[cfg(not(feature = "diagnostics"))]
-        let _ = shown;
+        let _ = (shown, resource);
     }
     // Diagnostics: the pass recorder's frame, triggers and saves.
     #[cfg(feature = "diagnostics")]
@@ -1280,7 +1420,6 @@ extern "system" fn present(
         crate::frame_profile::finish(frame, begin, dispatch, host_present_returned);
     }
     sentinel_tracy::frame_mark();
-    S_OK
 }
 /// Diagnostics: logs a presented frame that is black after one that was
 /// not, with what was presented and how many draws ran since.
@@ -1398,5 +1537,237 @@ mod tests {
     fn turned_off_the_watch_always_sleeps() {
         assert!(watch_sleeps(false, Duration::ZERO));
         assert!(watch_sleeps(false, CLOSE_WATCH));
+    }
+}
+
+/// The title's calls on a queue, with its submissions made by the layer's
+/// thread (`crate::submitline`).
+#[cfg(all(test, not(feature = "diagnostics")))]
+mod line_tests {
+    use super::*;
+    use crate::hostmem::Pool;
+    use crate::list::ownership_tests::TitleList;
+    use std::sync::Arc;
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    /// The line is on while a test holds this.
+    struct On;
+
+    impl On {
+        fn new() -> On {
+            crate::perf_flags::LINE_FOR_TEST.store(true, Ordering::Relaxed);
+            On
+        }
+    }
+
+    impl Drop for On {
+        fn drop(&mut self) {
+            crate::perf_flags::LINE_FOR_TEST.store(false, Ordering::Relaxed);
+        }
+    }
+
+    struct Title {
+        queue: This,
+        fence: This,
+    }
+
+    impl Title {
+        fn new() -> Title {
+            assert!(crate::host::host().is_some(), "a device");
+            let desc = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 0 };
+            let (mut queue, mut fence) = (std::ptr::null(), std::ptr::null());
+            assert_eq!(create(std::ptr::null(), &desc, &QUEUE_IIDS[0], &mut queue), S_OK);
+            let iid = &crate::fence::FENCE_IIDS[0];
+            assert_eq!(crate::fence::create(std::ptr::null(), 0, 0, iid, &mut fence), S_OK);
+            Title { queue, fence }
+        }
+
+        fn submit(&self, lists: &[This]) {
+            execute(self.queue, lists.len() as u32, lists.as_ptr());
+        }
+
+        /// The title's wait without the layer's help: it reads the value.
+        fn poll(&self, value: u64) {
+            let began = std::time::Instant::now();
+            while crate::fence::value(self.fence) < value {
+                assert!(began.elapsed().as_secs() < 60, "the fence stands below {value}");
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    fn moved(
+        list: &ID3D12GraphicsCommandList,
+        buffer: &ID3D12Resource,
+        from: D3D12_RESOURCE_STATES,
+        to: D3D12_RESOURCE_STATES,
+    ) {
+        // SAFETY: an open list and a live buffer.
+        unsafe { list.ResourceBarrier(&[crate::host::transition(buffer, from, to)]) };
+    }
+
+    /// Each list copies on the word the list before it wrote: one out of
+    /// order, left out, or run after its title list was recorded again,
+    /// leaves a wrong word behind it. No fence value may come before the
+    /// words of the lists ahead of its signal.
+    #[test]
+    fn the_titles_submissions_run_in_order_and_signal_behind_their_work() {
+        let _on = On::new();
+        const LISTS: usize = 400;
+        let host = crate::host::host().expect("a device");
+        crate::submitline::drain();
+        crate::host::settle_for_fence();
+        assert!(lines_up());
+        let title = Title::new();
+        let other = Title::new();
+        let (seed, data) = host.shared_buffer(Pool::Bind, 256).unwrap();
+        // SAFETY: inside the mapping.
+        unsafe { data.cast::<u32>().write(0x5a17) };
+        let card = [(); 2].map(|_| host.uav_buffer(Pool::Bind, 4096).unwrap());
+        let (output, result) = host.shared_buffer(Pool::Bind, 4096).unwrap();
+        // SAFETY: the whole mapping, before any list writes it.
+        unsafe { result.write_bytes(0, 4096) };
+        let words = |n: usize| {
+            // SAFETY: the card has written these.
+            unsafe { std::slice::from_raw_parts(result.cast::<u32>(), n) }.to_vec()
+        };
+        // Few lists, so that each is reset with its last recording waiting
+        // or on the card.
+        let lists: Vec<TitleList> = (0..12).map(|_| TitleList::new()).collect();
+        let record = |title: &TitleList, i: usize| {
+            crate::list::with_recording(title.list, |recorded, _| {
+                let list = &recorded.list;
+                let (from, to) = (&card[i % 2], &card[(i + 1) % 2]);
+                const COMMON: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_COMMON;
+                // SAFETY: an open list and live buffers.
+                unsafe {
+                    if i == 0 {
+                        list.CopyBufferRegion(to, 0, &seed, 0, 4);
+                    } else {
+                        list.CopyBufferRegion(to, 4 * i as u64, from, 4 * (i as u64 - 1), 4);
+                        moved(list, from, D3D12_RESOURCE_STATE_COPY_SOURCE, COMMON);
+                    }
+                    moved(list, to, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    list.CopyBufferRegion(&output, 4 * i as u64, to, 4 * i as u64, 4);
+                }
+                moved(list, to, D3D12_RESOURCE_STATE_COPY_SOURCE, COMMON);
+                moved(list, &output, D3D12_RESOURCE_STATE_COPY_DEST, COMMON);
+            })
+            .expect("an open list");
+        };
+        let jobs = crate::submitline::jobs();
+        let (mut at, mut value, mut gate, mut random) = (0, 0, 0, 0x9e37_79b9u32);
+        let mut ends = Vec::new();
+        while at < LISTS {
+            random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let count = (random >> 28).clamp(1, 11).min((LISTS - at) as u32) as usize;
+            let named: Vec<This> = (0..count)
+                .map(|k| {
+                    let list = &lists[k];
+                    if at > 0 {
+                        list.reset();
+                    }
+                    record(list, at + k);
+                    list.close();
+                    list.list
+                })
+                .collect();
+            // Lists not used by the first submission are open as made.
+            if at == 0 {
+                for list in &lists[count..] {
+                    list.close();
+                }
+            }
+            title.submit(&named);
+            at += count;
+            value += 1;
+            ends.push(at);
+            assert_eq!(signal(title.queue, title.fence, value), S_OK);
+            match random >> 25 & 7 {
+                // The queue is held at a fence the title reaches later, once
+                // it has seen what came before the wait: the wait holds back
+                // only what follows it. Then the line goes on.
+                0 => {
+                    gate += 1;
+                    assert_eq!(wait(title.queue, other.fence, gate), S_OK);
+                    title.poll(value);
+                    assert_eq!(crate::fence::signal(other.fence, gate), S_OK);
+                }
+                1 => title.poll(value),
+                // The title blocks on a value that may still be on the line.
+                2 => assert_eq!(crate::fence::block(title.fence, value), S_OK),
+                _ => {}
+            }
+            let reached = crate::fence::value(title.fence) as usize;
+            if reached > 0 {
+                let done = ends[reached - 1];
+                assert_eq!(words(done), vec![0x5a17; done], "a value came before its work");
+            }
+        }
+        title.poll(value);
+        assert_eq!(words(LISTS), vec![0x5a17; LISTS]);
+        // (All but those behind a wait that was not over.)
+        assert!(crate::submitline::jobs() - jobs > value / 2, "the line is to carry them");
+        for t in [title, other] {
+            assert_eq!(release(t.queue), 0);
+        }
+        // SAFETY: a plain query.
+        unsafe { host.device.GetDeviceRemovedReason().unwrap() };
+        assert!(host.log_messages().is_none());
+    }
+
+    /// An object let go while a submission waits its turn outlives it, though
+    /// everything started has finished; so does nothing for good.
+    #[test]
+    fn what_is_let_go_waits_for_the_submissions_on_the_line() {
+        let _on = On::new();
+        crate::submitline::drain();
+        crate::host::settle_for_fence();
+        let title = Title::new();
+        let list = TitleList::new();
+        list.close();
+        // The line stands: something of its work does not end.
+        let (go, stand) = std::sync::mpsc::channel::<()>();
+        let (stands, standing) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            crate::submitline::alone(|| {
+                stands.send(()).unwrap();
+                stand.recv().unwrap();
+            })
+        });
+        standing.recv().unwrap();
+        let before = crate::host::started();
+        title.submit(&[list.list]);
+        assert_eq!(signal(title.queue, title.fence, 1), S_OK);
+        assert_eq!(crate::host::started(), before, "the call returned with its work to come");
+        assert_eq!(crate::host::finished(), before);
+        let object = Arc::new(());
+        let kept = [Arc::downgrade(&object), {
+            let release = Arc::new(());
+            let weak = Arc::downgrade(&release);
+            crate::host::retire_release(0, release);
+            weak
+        }];
+        crate::host::retire(object);
+        assert!(kept.iter().all(|k| k.upgrade().is_some()), "gone before the list ran");
+        assert_eq!(crate::fence::value(title.fence), 0);
+        go.send(()).unwrap();
+        holder.join().unwrap();
+        title.poll(1);
+        for value in 2..8 {
+            list.reset();
+            list.close();
+            title.submit(&[list.list]);
+            assert_eq!(signal(title.queue, title.fence, value), S_OK);
+            title.poll(value);
+        }
+        // (The release-only ones go on a thread of their own.)
+        let began = std::time::Instant::now();
+        while kept.iter().any(|k| k.upgrade().is_some()) {
+            assert!(began.elapsed().as_secs() < 10, "kept for good");
+            std::thread::yield_now();
+        }
+        assert_eq!(crate::submitline::due(), crate::host::started());
+        assert_eq!(release(title.queue), 0);
     }
 }
