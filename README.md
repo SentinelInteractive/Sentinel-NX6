@@ -80,7 +80,7 @@ While running: **F10** opens the graphics settings, **F9** shows frame rate and 
 cargo build --release -p sentinel
 ```
 
-The binary is written to `target\release\sentinel.exe` and the compiled replacement shaders to `target\shader-replace\`. `runtime\package.ps1` puts both into the runtime folder as above. The managed bridge assemblies under `managed\` are already built in the release package; rebuilding them offline is done with `managed\build.ps1`.
+The binary is written to `target\release\sentinel.exe` and the compiled replacement shaders to `target\shader-replace\`. `runtime\package.ps1` puts both into the runtime folder as above. The managed bridge assemblies under `managed\` are not part of the runtime zip; build them with `managed\build.ps1` when working on the managed plugin host or its tests.
 
 ---
 
