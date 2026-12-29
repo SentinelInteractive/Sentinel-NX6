@@ -30,12 +30,25 @@ jobs:
         with:
           workspaces: ". -> target"
 
-      # sentinel-plugin-host's CLR tests read managed\bin (built offline with
-      # the Visual Studio Roslyn csc.exe from the managed\*.csproj projects, no
-      # NuGet or network). managed\bin is gitignored build output.
+      # sentinel-plugin-host's CLR tests read managed\bin, built by
+      # managed/build.ps1 with the Visual Studio Roslyn csc.exe from the
+      # managed\*.csproj projects (managed\bin is gitignored build output).
+      # The script needs the netstandard2.0 reference assemblies; the runner
+      # has none cached, so fetch NETStandard.Library 2.0.3 from nuget.org.
+      - name: Fetch netstandard2.0 reference assemblies
+        shell: pwsh
+        run: |
+          $pkg = Join-Path $env:RUNNER_TEMP 'netstandard.library.2.0.3.zip'
+          Invoke-WebRequest -Uri 'https://www.nuget.org/api/v2/package/NETStandard.Library/2.0.3' -OutFile $pkg
+          $dir = Join-Path $env:RUNNER_TEMP 'netstandard.library.2.0.3'
+          Expand-Archive -LiteralPath $pkg -DestinationPath $dir -Force
+          $ref = Join-Path $dir 'build\netstandard2.0\ref'
+          if (-not (Test-Path -LiteralPath (Join-Path $ref 'netstandard.dll'))) { throw "netstandard.dll not found in $ref" }
+          "NETSTANDARD_REF_DIR=$ref" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
       - name: Build managed test fixtures
         shell: pwsh
-        run: ./managed/build.ps1
+        run: ./managed/build.ps1 -NetStandardRefDir $env:NETSTANDARD_REF_DIR
 
       # No game files are needed: tests that need a title image or another
       # fixture are #[ignore]d in their crate and reported as ignored. A hosted
