@@ -48,13 +48,23 @@ The full list of `SENTINEL_*` variables is in [docs/environment-variables.md](do
 
 ---
 
-## Using the build
+## Using the runtime
 
-Sentinel NX6 ships as source here. To try it:
+The runtime folder is included in this repository under [`runtime\Sentinel\`](runtime/Sentinel/README.md): `configure.cmd`, `series-s.cmd`, `series-x.cmd`, `options.ini`, `bin\launch.ps1`, the FSR DLLs (`bin\fsr\`) and the D3D12 Agility SDK DLLs (`bin\D3D12\`). No separate Sentinel AMD package is needed.
 
-1. Start from an existing Sentinel AMD release package (it supplies the launcher, managed assemblies and your `data\` folder).
-2. Build `sentinel.exe` from this repository (below).
-3. Replace the package's `bin\sentinel.exe` with your build and launch through `launcher.cmd` as usual.
+You still supply your own unpacked game folder; this repository contains no game files.
+
+- **Release zip:** each `v*` tag runs the release workflow, which builds `sentinel.exe` and attaches `Sentinel-NX6-windows-x64.zip` to the release. The zip is the assembled `Sentinel\` folder with `bin\sentinel.exe` and `bin\shader-replace\` already in place. Unpack it, run `configure.cmd`, then `series-x.cmd` or `series-s.cmd`.
+- **From source:** build `sentinel.exe` (below), then assemble the two build outputs into the runtime folder with `runtime\package.ps1`:
+
+```powershell
+cargo build --release -p sentinel
+powershell -ExecutionPolicy Bypass -File runtime\package.ps1 -Zip dist\Sentinel-NX6-windows-x64.zip
+```
+
+  This copies `runtime\Sentinel\`, `target\release\sentinel.exe` and the compiled `target\shader-replace\` into `dist\Sentinel\` (and writes the zip). Run `dist\Sentinel\configure.cmd`, then `dist\Sentinel\series-x.cmd` or `series-s.cmd`.
+
+`bin\dlss\` (NVIDIA DLSS model DLLs) and `SDL3.dll` are not included; without them the runtime uses FSR or the title's own upscaler, and XInput for pads. `options.ini` documents the launcher keys; every `SENTINEL_*` variable is in [docs/environment-variables.md](docs/environment-variables.md).
 
 While running: **F10** opens the graphics settings, **F9** shows frame rate and memory use.
 
@@ -70,7 +80,7 @@ While running: **F10** opens the graphics settings, **F9** shows frame rate and 
 cargo build --release -p sentinel
 ```
 
-The binary is written to `target\release\sentinel.exe`. Copy it into the `bin\` folder of your release package. The managed bridge assemblies under `managed\` are already built in the release package; rebuilding them offline is done with `managed\build.ps1`.
+The binary is written to `target\release\sentinel.exe` and the compiled replacement shaders to `target\shader-replace\`. `runtime\package.ps1` puts both into the runtime folder as above. The managed bridge assemblies under `managed\` are already built in the release package; rebuilding them offline is done with `managed\build.ps1`.
 
 ---
 

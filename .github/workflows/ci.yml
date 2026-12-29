@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: cargo test --workspace (Windows x64)
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      # rust-toolchain.toml pins the toolchain and its components; rustup
+      # installs them on first use in the repository folder.
+      - name: Install pinned Rust toolchain
+        run: rustup show active-toolchain
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+
+      # sentinel-plugin-host's CLR tests read managed\bin (built offline with
+      # the Visual Studio Roslyn csc.exe from the managed\*.csproj projects, no
+      # NuGet or network). managed\bin is gitignored build output.
+      - name: Build managed test fixtures
+        shell: pwsh
+        run: ./managed/build.ps1
+
+      # No game files are needed: tests that need a title image or another
+      # fixture are #[ignore]d in their crate and reported as ignored. A hosted
+      # runner has no GPU, so SENTINEL_TEST_WARP=1 runs the D3D12 unit tests on
+      # WARP, the CPU rasterizer (the tests' own switch: sentinel-gpu's host
+      # device and sentinel-shader's gpu module then skip the hardware adapter
+      # and run WARP only). One test thread, because many tests set
+      # process-wide perf switches and share one host device, which races and
+      # deadlocks when libtest runs them in parallel. Replacement shaders are
+      # compiled by apps/sentinel/build.rs with dxc.exe from the Windows SDK.
+      - name: Run workspace tests
+        env:
+          SENTINEL_TEST_WARP: "1"
+        run: cargo test --workspace -- --test-threads=1

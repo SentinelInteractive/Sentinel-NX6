@@ -53,7 +53,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 
 ### D. `Error: no replacement shaders: none of these folders exists`
 - **Cause:** You ran `sentinel.exe` outside the Sentinel runtime folder (or compiled from source and ran `target\release\sentinel.exe` directly without `SENTINEL_SHADER_REPLACE`).
-- **Fix:** Copy `sentinel.exe` into your full Sentinel package's **`Sentinel\bin\`** folder (right beside `shader-replace\`, `dlss\`, and `fsr\`), and start the game via `series-s.cmd` or `series-x.cmd`.
+- **Fix:** Run `sentinel.exe` from a `bin\` folder that has `shader-replace\`, `fsr\` and `D3D12\` beside it: use the release zip, or `dist\Sentinel\` assembled by `runtime\package.ps1`, and start the game via `series-s.cmd` or `series-x.cmd`.
 
 ### E. Command Prompt Opens and Closes Immediately
 - **Cause:** Either `configure.cmd` was never run (`no game-dir.txt`), `game-dir.txt` points to the wrong folder (no `game_scarlett_master.exe`), `options.ini` has an invalid value (`frame_rate` only accepts `30`, `40`, or `60`), or you double-clicked `sentinel.exe` directly.

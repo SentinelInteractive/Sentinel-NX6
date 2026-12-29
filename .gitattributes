@@ -2,3 +2,7 @@
 # Keep cache keys stable across Git checkout settings.
 crates/sentinel-shader/src/**/*.rs text eol=lf
 crates/sentinel-gpu/src/shader_cache.rs text eol=lf
+
+# Runtime package: cmd.exe needs CRLF .cmd files; bundled DLLs are binary.
+*.cmd text eol=crlf
+*.dll binary

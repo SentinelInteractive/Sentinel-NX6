@@ -31,7 +31,7 @@ Console titles expect a 16 GB **Unified Memory Architecture (UMA)** where CPU an
 ### 4. I don't see `series-s.cmd`, `series-x.cmd`, or `configure.cmd`!
 Two possibilities:
 1. **Windows hides file extensions by default:** Look for files simply named **`configure`**, **`series-s`**, and **`series-x`** (with gear/command icons) in your `Sentinel\` folder.
-2. **You downloaded only the GitHub source ZIP or standalone `sentinel.exe`:** GitHub only hosts the open-source Sentinel AMD code and `sentinel.exe` binary. You must extract the base Sentinel runtime folder first (which contains `configure`, `series-s`, `series-x`, `bin\dlss`, `bin\fsr`, and `bin\shader-replace`), then place the Enhanced `sentinel.exe` inside **`Sentinel\bin\`**.
+2. **You have a source checkout or a bare `sentinel.exe`:** the runtime folder lives at **`runtime\Sentinel\`** in this repository (`configure`, `series-s`, `series-x`, `bin\fsr`, `bin\D3D12`). Use the release zip (`Sentinel-NX6-windows-x64.zip`), which already has `bin\sentinel.exe` and `bin\shader-replace\`, or after building run `runtime\package.ps1` to assemble `dist\Sentinel\`.
 
 ---
 

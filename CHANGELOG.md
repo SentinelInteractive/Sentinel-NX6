@@ -9,6 +9,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `sentinel-` prefix, the binary is `sentinel.exe`, environment variables are `SENTINEL_*`, and
   the runtime folder is `Sentinel\`. Upstream credits and the GPL license are unchanged.
 
+### Added (2026-12-29, in-repo runtime and CI)
+
+- `runtime/Sentinel/`: the runtime folder itself (`configure.cmd`, `series-s.cmd`, `series-x.cmd`,
+  `options.ini`, `bin/launch.ps1`), with the redistributable AMD FidelityFX DLLs (`bin/fsr/`) and
+  Microsoft D3D12 Agility SDK 1.620.2 (`bin/D3D12/`) and their licence files. NVIDIA DLSS DLLs and
+  `SDL3.dll` are not included. `bin/launch.ps1` reads `game-dir.txt` and `options.ini` and sets the
+  `SENTINEL_*` paths and switches. `runtime/package.ps1` assembles the folder with a built
+  `sentinel.exe` and the compiled `shader-replace/`, optionally into a zip.
+- `.github/workflows/ci.yml`: runs `cargo test --workspace` on `windows-latest`.
+- `.github/workflows/release.yml`: release build of `sentinel.exe` (`cargo build --release -p sentinel`)
+  on `main` and pull requests, uploads the assembled runtime zip as an artifact, and attaches it to
+  a GitHub Release on `v*` tags.
+
 ### Added (2026-12-29, performance-test sync)
 
 - Shader translation: 16-bit float sums, products, maxima, minima and conversions use the card's

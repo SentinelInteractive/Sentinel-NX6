@@ -1,4 +1,11 @@
 /target
 /managed/bin/
 **/*.rs.bk
+/dist
+/runtime/Sentinel/game-dir.txt
+/runtime/Sentinel/cache/
+/runtime/Sentinel/data/
+/runtime/Sentinel/logs/
+/runtime/Sentinel/bin/sentinel.exe
+/runtime/Sentinel/bin/shader-replace/
 

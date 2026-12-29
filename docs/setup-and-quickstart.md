@@ -1,6 +1,6 @@
 # Setup, Quick Start & Save Migration Guide
 
-> **Important:** This repository contains **only** the open-source `sentinel.exe` compatibility layer (`GPL-3.0-or-later`). It contains **no** game files, assets, or proprietary SDK DLLs.
+> **Important:** This repository contains **no** game files or assets. The runtime folder under [`runtime\Sentinel\`](../runtime/Sentinel/README.md) holds the launcher scripts, `options.ini`, and the redistributable FSR (`bin\fsr\`) and D3D12 Agility SDK (`bin\D3D12\`) DLLs with their licence files. NVIDIA DLSS DLLs and `SDL3.dll` are **not** included. The compatibility layer itself is `GPL-3.0-or-later`.
 
 ---
 
@@ -8,32 +8,35 @@
 
 To run the game, you need **two things**:
 1. **Your unpacked game folder** containing `game_scarlett_master.exe`, the `.rpf` archives (`appdata0.rpf`, `common.rpf`, `levels.rpf`, etc.), and `data\ttdb\graphics\ttdb_graphics.ttpf` (`34,411,776` bytes).
-2. **The full Sentinel runtime folder** (which includes `configure.cmd`, `series-s.cmd`, `series-x.cmd`, `options.ini`, `bin\dlss\`, `bin\fsr\`, `bin\shader-replace\`, and `bin\SDL3.dll`).
+2. **The Sentinel runtime folder**, which lives in this repository at `runtime\Sentinel\`. A **release zip** (`Sentinel-NX6-windows-x64.zip` from the Releases page, built by `.github/workflows/release.yml`) already has `bin\sentinel.exe` and `bin\shader-replace\` in place; from a source checkout, `runtime\package.ps1` assembles them into `dist\Sentinel\` (see the [README](../README.md#using-the-runtime)).
 
 > [!WARNING]
 > **Do not run `sentinel.exe` in an empty folder!**
-> Downloading *only* `sentinel.exe` from GitHub Releases without the base Sentinel AMD folder structure will fail immediately with:
+> `sentinel.exe` without the runtime folder fails immediately with:
 > `Error: no replacement shaders: none of these folders exists: ...\shader-replace`
-> Always extract the base Sentinel package first, then copy the enhanced `sentinel.exe` into `Sentinel\bin\sentinel.exe` (overwriting the existing file).
+> Use the release zip (or run `runtime\package.ps1` after building so `bin\sentinel.exe` sits beside `bin\shader-replace\`, `bin\fsr\` and `bin\D3D12\`).
 
-Expected `Sentinel\` folder layout:
+Expected `Sentinel\` folder layout (this is `runtime\Sentinel\` in the repository, plus build outputs):
 ```text
 Sentinel\
-├── configure.cmd
-├── series-s.cmd
-├── series-x.cmd
-├── options.ini
-├── controls.ini          (optional: see docs/controls.example.ini)
-├── game-dir.txt          (created by configure.cmd)
-├── mods\                 (optional: drop .dll / .asi trainers here)
-├── mfg\                  (optional: drop MFGUnlocker winmm.dll here)
-└── bin\
-    ├── sentinel.exe          <-- replace this with the Enhanced release binary
-    ├── launch.ps1
-    ├── SDL3.dll
-    ├── dlss\
-    ├── fsr\
-    └── shader-replace\
+  configure.cmd
+  series-s.cmd
+  series-x.cmd
+  options.ini
+  controls.ini          (optional: see docs/controls.example.ini)
+  game-dir.txt          (created by configure.cmd)
+  mods\                 (optional: drop .dll / .asi trainers here)
+  mfg\                  (optional: drop MFGUnlocker winmm.dll here)
+  cache\                (created at run time; safe to delete)
+  data\                 (created at run time; saves and settings)
+  bin\
+    sentinel.exe          <-- built by the release workflow or from source (target\release\sentinel.exe)
+    launch.ps1
+    D3D12\                (Microsoft D3D12 Agility SDK 1.620.2, included)
+    fsr\                  (AMD FidelityFX DLLs, included)
+    dlss\                 (optional: NVIDIA DLSS DLLs, NOT included)
+    shader-replace\       <-- compiled from shaders\replace by the build
+    SDL3.dll              (optional: extra pad support, NOT included)
 ```
 
 ---
@@ -76,7 +79,7 @@ If your PC has both an Intel/AMD integrated GPU and a dedicated NVIDIA/AMD GPU, 
 
 > [!NOTE]
 > **Do I always launch via `series-s.cmd` or `series-x.cmd`?**
-> Yes! Do **not** double-click `sentinel.exe` directly: `series-s.cmd` and `series-x.cmd` set `SENTINEL_CACHE_DIR`, `SENTINEL_DATA_DIR`, `SENTINEL_DLSS_PATH`, and `SENTINEL_FSR_PATH`. You can right-click `series-s.cmd` or `series-x.cmd` and click **Send to > Desktop (create shortcut)** for one-click launching.
+> Yes! Do **not** double-click `sentinel.exe` directly: `series-s.cmd` and `series-x.cmd` run `bin\launch.ps1`, which sets `SENTINEL_GAME_DIR`, `SENTINEL_CACHE_DIR`, `SENTINEL_DATA_DIR`, `SENTINEL_FSR_PATH`, and `SENTINEL_DLSS_PATH` (when `bin\dlss\` holds DLSS DLLs) from `game-dir.txt` and `options.ini`. You can right-click `series-s.cmd` or `series-x.cmd` and click **Send to > Desktop (create shortcut)** for one-click launching.
 
 ### Step 5: Wait for Shader Precompilation at Startup!
 On first launch (or after clearing `Sentinel\cache`), **all keyboard, mouse, and controller input is intentionally held** until the pipeline compilation counter at the top of the window reaches 100%. Once `play.log` prints:
@@ -141,4 +144,4 @@ Sentinel does not require an external launcher, but if you want to build and lau
      "recommended": {}
    }
    ```
-4. Note that when launching outside `Sentinel\bin\`, you must also point `SENTINEL_SHADER_REPLACE`, `SENTINEL_DLSS_PATH`, and `SENTINEL_FSR_PATH` to the folders from the Sentinel runtime package.
+4. Note that when launching outside `Sentinel\bin\`, you must also point `SENTINEL_SHADER_REPLACE`, `SENTINEL_DLSS_PATH`, and `SENTINEL_FSR_PATH` to the folders in the runtime folder (`bin\shader-replace\`, `bin\dlss\`, `bin\fsr\`).
